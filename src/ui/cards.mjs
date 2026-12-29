@@ -21,9 +21,11 @@ export function buildFlightsCspMeta() {
 export function buildAirbnbMapCspMeta(publicBaseUrl = "https://mcp-server-havc.onrender.com") {
   const origin = String(publicBaseUrl || "").replace(/\/$/, "");
   const connectDomains = [
-    "https://*.basemaps.cartocdn.com",
     "https://tile.openstreetmap.org",
+    "https://*.tile.openstreetmap.fr",
     "https://overpass-api.de",
+    "https://overpass.kumi.systems",
+    "https://fr.wikipedia.org",
   ];
   if (/^https?:\/\//i.test(origin)) {
     connectDomains.push(origin);
@@ -33,8 +35,8 @@ export function buildAirbnbMapCspMeta(publicBaseUrl = "https://mcp-server-havc.o
       csp: {
         resourceDomains: [
           "https://unpkg.com",
-          "https://*.basemaps.cartocdn.com",
           "https://tile.openstreetmap.org",
+          "https://*.tile.openstreetmap.fr",
           "https://a0.muscache.com",
           "https://*.muscache.com",
         ],
@@ -165,14 +167,56 @@ function formatRouteTitle(origLabel, origCode, destLabel, destCode) {
 
 function extractCompactPrice(rawPrice) {
   if (rawPrice == null) return "Tarif";
-  const s = String(rawPrice).trim();
-  const eurMatch = s.match(/(\d[\d\s.,]*)\s*(€|EUR)/i);
-  if (eurMatch) return `${eurMatch[1].replace(/\s+/g, " ").trim()} €`;
-  const curMatch = s.match(/([$£])\s*(\d[\d\s.,]*)/);
-  if (curMatch) return `${curMatch[1]}${curMatch[2].trim()}`;
-  const numMatch = s.match(/(\d[\d.,]*)/);
-  if (numMatch && s.length > 14) return `${numMatch[1]} €`;
-  return s.length > 12 ? s.slice(0, 12).trim() : s;
+  const s = String(rawPrice).replace(/\u00a0/g, " ").trim();
+  // Match "€236 total", "236 €", "236 EUR", "1 234 €", etc.
+  const leadCur = s.match(/^(€|\$|£)\s*(\d[\d\s.,]*)/);
+  if (leadCur) {
+    const num = leadCur[2].replace(/\s+/g, "").replace(/[.,]00$/, "");
+    return leadCur[1] === "€" ? `${num} €` : `${leadCur[1]}${num}`;
+  }
+  const trailCur = s.match(/(\d[\d\s.,]*)\s*(€|EUR|\$|£)/i);
+  if (trailCur) {
+    const num = trailCur[1].replace(/\s+/g, "").replace(/[.,]00$/, "");
+    const cur = trailCur[2].toUpperCase();
+    return cur === "€" || cur === "EUR" ? `${num} €` : `${trailCur[2]}${num}`;
+  }
+  const numOnly = s.match(/(\d[\d\s.,]*)/);
+  if (numOnly) {
+    const num = numOnly[1].replace(/\s+/g, "").replace(/[.,]00$/, "");
+    return `${num} €`;
+  }
+  return s.length > 10 ? s.slice(0, 10).trim() : s;
+}
+
+function normalizeFullPrice(rawPrice) {
+  if (rawPrice == null) return "Voir tarif";
+  const s = String(rawPrice).replace(/\u00a0/g, " ").trim();
+  return s.replace(/^€\s*(\d[\d\s.,]*)/, "$1 €").replace(/\bEUR\b/gi, "€");
+}
+
+function translateRating(raw) {
+  if (!raw) return "";
+  const s = String(raw).trim();
+  const m = s.match(/(\d+[.,]\d+|\d+)\s*(?:out of 5|sur 5)(?:[^0-9]*(\d[\d\s,]*)\s*(?:reviews?|avis))?/i);
+  if (m) {
+    const score = m[1].replace(".", ",");
+    const count = m[2] ? m[2].replace(/[\s,]+/g, "") : null;
+    return count ? `${score} (${count} avis)` : score;
+  }
+  return s;
+}
+
+function translateStayDetails(raw) {
+  if (!raw) return "";
+  return String(raw)
+    .replace(/\bbedrooms?\b/gi, "ch.")
+    .replace(/\b(\d+)\s+beds?\b/gi, (_, n) => `${n} lit${Number(n) > 1 ? "s" : ""}`)
+    .replace(/\b(double|queen|king)\s+bed\b/gi, "lit double")
+    .replace(/\bbaths?\b/gi, "sdb")
+    .replace(/\bbathrooms?\b/gi, "sdb")
+    .replace(/\bguests?\b/gi, "voyageurs")
+    .replace(/\bprivate room\b/gi, "Chambre privée")
+    .replace(/\bentire home\b/gi, "Logement entier");
 }
 
 function normalizeBadges(rawBadges) {
@@ -310,11 +354,12 @@ export function normalizeToolPayloadForCards(toolName, rawPayload) {
         item?.demandStayListing?.description?.name?.localizedStringWithTranslationPreference ||
         item?.title ||
         "Logement Airbnb";
-      const priceFull =
+      const priceFull = normalizeFullPrice(
         item?.structuredDisplayPrice?.primaryLine?.accessibilityLabel ||
         item?.structuredDisplayPrice?.primaryLine?.price ||
         item?.price ||
-        "Voir tarif";
+        "Voir tarif"
+      );
       const priceShort = extractCompactPrice(
         item?.structuredDisplayPrice?.primaryLine?.price || priceFull
       );
@@ -322,9 +367,9 @@ export function normalizeToolPayloadForCards(toolName, rawPayload) {
         item?.structuredDisplayPrice?.explanationData?.priceDetails ||
         item?.structuredDisplayPrice?.secondaryLine?.accessibilityLabel ||
         "";
-      const rating = item?.avgRatingA11yLabel || item?.rating || "";
-      const details = item?.structuredContent?.primaryLine || "";
-      const secondary = item?.structuredContent?.secondaryLine || "";
+      const rating = translateRating(item?.avgRatingA11yLabel || item?.rating || "");
+      const details = translateStayDetails(item?.structuredContent?.primaryLine || "");
+      const secondary = translateStayDetails(item?.structuredContent?.secondaryLine || "");
       const badges = normalizeBadges(item?.badges).map(translateBadge);
       const photo =
         item?.contextualPictures?.[0]?.picture ||
@@ -700,6 +745,12 @@ html, body { height: 100%; font-family: -apple-system, BlinkMacSystemFont, "SF P
   box-shadow: 0 2px 6px rgba(0,0,0,0.28); display: flex; align-items: center; justify-content: center;
   color: #fff; font-size: 11px; font-weight: 800;
 }
+.poi-status {
+  font-size: 11px; font-weight: 600; color: var(--muted);
+  background: #f3f4f6; padding: 3px 8px; border-radius: 999px; white-space: nowrap;
+}
+.poi-status.ok { background: #ecfdf5; color: #047857; }
+.poi-status.err { background: #fef2f2; color: #b91c1c; }
 .link-ghost {
   font-size: 12px; font-weight: 600; color: var(--blue); text-decoration: none;
   border: 1px solid #bfdbfe; padding: 5px 11px; border-radius: 999px; background: #fff;
@@ -707,12 +758,13 @@ html, body { height: 100%; font-family: -apple-system, BlinkMacSystemFont, "SF P
 .empty { padding: 24px; text-align: center; color: var(--muted); font-size: 13px; }
 @media (max-width: 760px) {
   .main { flex-direction: column; }
-  .map-pane { flex: 0 0 48%; width: 100%; }
+  .map-pane { flex: 0 0 50%; width: 100%; }
   .list-pane {
     flex: 1; flex-direction: row; overflow-x: auto; overflow-y: hidden;
     scroll-snap-type: x mandatory; border-left: none; border-top: 1px solid var(--border);
   }
   .s-card { flex: 0 0 80vw; scroll-snap-align: start; overflow-y: auto; }
+  .price-pill { padding: 3px 7px; font-size: 11px; }
 }
 `;
 
@@ -747,16 +799,22 @@ let state = {
 };
 
 function jitterCoords(items) {
-  const counts = new Map();
+  const placed = [];
   return items.map((it) => {
     if (it.lat == null || it.lng == null) return { ...it, mapLat: null, mapLng: null };
-    const key = it.lat.toFixed(4) + "," + it.lng.toFixed(4);
-    const n = counts.get(key) || 0;
-    counts.set(key, n + 1);
-    if (n === 0) return { ...it, mapLat: it.lat, mapLng: it.lng };
-    const angle = n * 2.1;
-    const dist = 0.00045 * Math.ceil(n / 2);
-    return { ...it, mapLat: it.lat + Math.sin(angle) * dist, mapLng: it.lng + Math.cos(angle) * dist };
+    let mapLat = it.lat;
+    let mapLng = it.lng;
+    let tries = 0;
+    while (tries < 14 && placed.some((p) => Math.abs(p.lat - mapLat) < 0.0012 && Math.abs(p.lng - mapLng) < 0.0019)) {
+      tries++;
+      const angle = tries * 2.39996; // golden angle spiral
+      const rLat = 0.0013 * Math.sqrt(tries);
+      const rLng = 0.0020 * Math.sqrt(tries);
+      mapLat = it.lat + Math.sin(angle) * rLat;
+      mapLng = it.lng + Math.cos(angle) * rLng;
+    }
+    placed.push({ lat: mapLat, lng: mapLng });
+    return { ...it, mapLat, mapLng };
   });
 }
 
@@ -821,9 +879,11 @@ function selectStay(id, panMap) {
     if (active && !panMap) el.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
   });
   state.stayMarkers.forEach((entry, key) => {
+    const isActive = key === id;
+    entry.marker.setZIndexOffset(isActive ? 1000 : 0);
     const el = entry.marker.getElement()?.querySelector(".price-pill");
-    if (el) el.classList.toggle("active", key === id);
-    if (key === id && panMap) {
+    if (el) el.classList.toggle("active", isActive);
+    if (isActive && panMap) {
       entry.marker.openPopup();
       if (state.map) state.map.panTo(entry.marker.getLatLng(), { animate: true });
     }
@@ -872,14 +932,30 @@ function resetPoi() {
   renderCards();
 }
 
+function setPoiStatus(text, kind) {
+  const el = document.getElementById("poi-status");
+  if (!el) return;
+  el.textContent = text;
+  el.className = "poi-status" + (kind ? " " + kind : "");
+}
+
 async function loadPois(lat, lng) {
   if (!state.map) return;
+  setPoiStatus("POIs…", "");
   try {
     const base = state.apiBase || "";
     const res = await fetch(base + "/api/pois?lat=" + encodeURIComponent(lat) + "&lng=" + encodeURIComponent(lng) + "&radius=3500");
-    if (!res.ok) return;
+    if (!res.ok) {
+      setPoiStatus("POIs indisponibles", "err");
+      return;
+    }
     const data = await res.json();
     const pois = Array.isArray(data?.pois) ? data.pois : [];
+    if (pois.length === 0) {
+      setPoiStatus("POIs indisponibles", "err");
+      return;
+    }
+    setPoiStatus(pois.length + " POIs", "ok");
     const symbols = { monument: "M", museum: "A", district: "Q", beach: "P", transit: "T" };
     pois.forEach((poi) => {
       const icon = L.divIcon({
@@ -888,7 +964,7 @@ async function loadPois(lat, lng) {
         iconSize: [24, 24],
         iconAnchor: [12, 12],
       });
-      const marker = L.marker([poi.lat, poi.lng], { icon }).addTo(state.map);
+      const marker = L.marker([poi.lat, poi.lng], { icon, zIndexOffset: 200 }).addTo(state.map);
       marker.bindTooltip(esc(poi.name) + " · " + esc(poi.categoryLabel || "POI"));
       marker.on("click", () => {
         state.activePoi = poi;
@@ -898,7 +974,9 @@ async function loadPois(lat, lng) {
       });
       state.poiMarkers.push(marker);
     });
-  } catch {}
+  } catch {
+    setPoiStatus("POIs indisponibles", "err");
+  }
 }
 
 function renderAirbnbBoard(board, apiBase) {
@@ -916,7 +994,7 @@ function renderAirbnbBoard(board, apiBase) {
   mount.innerHTML =
     '<div class="app">' +
       '<div class="topbar">' +
-        '<div class="brand"><span class="brand-dot">A</span><span>' + esc(board.title || "Sélection Airbnb") + '</span><span class="subtitle">' + esc(board.subtitle || "") + '</span></div>' +
+        '<div class="brand"><span class="brand-dot">A</span><span>' + esc(board.title || "Sélection Airbnb") + '</span><span class="subtitle">' + esc(board.subtitle || "") + '</span><span class="poi-status" id="poi-status"></span></div>' +
         openBtn +
       '</div>' +
       '<div class="poi-bar" id="poi-bar">' +
@@ -943,8 +1021,8 @@ function renderAirbnbBoard(board, apiBase) {
   const withCoords = jitterCoords(board.items || []).filter((it) => it.mapLat != null && it.mapLng != null);
   const map = L.map("map", { zoomControl: true });
   state.map = map;
-  L.tileLayer("https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png", {
-    attribution: '&copy; OpenStreetMap &copy; CARTO',
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    attribution: '&copy; OpenStreetMap contributors',
     maxZoom: 19,
   }).addTo(map);
 
@@ -958,7 +1036,7 @@ function renderAirbnbBoard(board, apiBase) {
         className: "",
         html: '<div class="price-pill">' + esc(s.priceShort || s.price) + '</div>',
         iconSize: null,
-        iconAnchor: [24, 14],
+        iconAnchor: [22, 12],
       });
       const marker = L.marker([s.mapLat, s.mapLng], { icon }).addTo(map);
       marker.bindPopup(
@@ -972,7 +1050,7 @@ function renderAirbnbBoard(board, apiBase) {
       state.stayMarkers.set(s.id, { marker, data: s });
       bounds.push([s.mapLat, s.mapLng]);
     });
-    map.fitBounds(bounds, { padding: [42, 42], maxZoom: 15 });
+    map.fitBounds(bounds, { padding: [36, 36], maxZoom: 15 });
     loadPois(sumLat / withCoords.length, sumLng / withCoords.length);
   } else {
     map.setView([37.9838, 23.7275], 12);

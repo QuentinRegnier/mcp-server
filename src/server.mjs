@@ -6,7 +6,11 @@ import { TravelMcpRegistry } from "./mcp/gateway.mjs";
 import { AirbnbProvider } from "./providers/airbnb.provider.mjs";
 import { GoogleFlightsProvider } from "./providers/google-flights.provider.mjs";
 import { SkyscannerProvider } from "./providers/skyscanner.provider.mjs";
-import { VisualBoardStore, renderStandaloneBoardHtml } from "./ui/cards.mjs";
+import {
+  VisualBoardStore,
+  normalizeToolPayloadForCards,
+  renderStandaloneBoardHtml,
+} from "./ui/cards.mjs";
 import { fetchNearbyPois } from "./services/pois.mjs";
 
 const PORT = Number(process.env.PORT || 10000);
@@ -229,6 +233,64 @@ const httpServer = http.createServer(async (req, res) => {
       const radius = url.searchParams.get("radius") || "3500";
       const result = await fetchNearbyPois(lat, lng, radius);
       return sendJson(res, result.ok ? 200 : 400, result);
+    }
+
+    if (url.pathname === "/preview/flights" && req.method === "GET") {
+      const samplePayload = {
+        provider: "skyscanner",
+        route: {
+          origin: { skyId: "CDG", title: "Paris Charles de Gaulle (CDG)" },
+          destination: { skyId: "ATH", title: "Athens International (ATH)" },
+          departure_date: "2027-01-05",
+          return_date: "2027-01-12",
+          adults: 1,
+        },
+        search_url: "https://www.skyscanner.fr/transport/vols/cdg/ath/270105/270112/?adults=1&cabinclass=economy&rtn=1",
+        itineraries: [
+          {
+            id: "preview-1",
+            price: "275 €",
+            legs: [
+              { origin: "CDG", destination: "ATH", departure: "2027-01-05T14:05:00", arrival: "2027-01-05T18:15:00", duration_minutes: 190, stops: 0, airlines: ["SKY express"], airline_logos: ["https://logos.skyscnr.com/images/airlines/favicon/GQ.png"] },
+              { origin: "ATH", destination: "CDG", departure: "2027-01-12T10:30:00", arrival: "2027-01-12T13:05:00", duration_minutes: 215, stops: 0, airlines: ["SKY express"], airline_logos: ["https://logos.skyscnr.com/images/airlines/favicon/GQ.png"] },
+            ],
+          },
+          {
+            id: "preview-2",
+            price: "282 €",
+            legs: [
+              { origin: "CDG", destination: "ATH", departure: "2027-01-05T09:00:00", arrival: "2027-01-05T13:15:00", duration_minutes: 195, stops: 0, airlines: ["Volotea"], airline_logos: ["https://logos.skyscnr.com/images/airlines/favicon/V7.png"] },
+              { origin: "ATH", destination: "CDG", departure: "2027-01-12T16:00:00", arrival: "2027-01-12T18:40:00", duration_minutes: 220, stops: 0, airlines: ["SKY express"], airline_logos: ["https://logos.skyscnr.com/images/airlines/favicon/GQ.png"] },
+            ],
+          },
+          {
+            id: "preview-3",
+            price: "300 €",
+            legs: [
+              { origin: "CDG", destination: "ATH", departure: "2027-01-05T11:20:00", arrival: "2027-01-05T15:30:00", duration_minutes: 190, stops: 0, airlines: ["Volotea"], airline_logos: ["https://logos.skyscnr.com/images/airlines/favicon/V7.png"] },
+              { origin: "ATH", destination: "CDG", departure: "2027-01-12T12:15:00", arrival: "2027-01-12T14:55:00", duration_minutes: 220, stops: 0, airlines: ["Volotea"], airline_logos: ["https://logos.skyscnr.com/images/airlines/favicon/V7.png"] },
+            ],
+          },
+          {
+            id: "preview-4",
+            price: "312 €",
+            legs: [
+              { origin: "CDG", destination: "ATH", departure: "2027-01-05T07:10:00", arrival: "2027-01-05T11:25:00", duration_minutes: 195, stops: 0, airlines: ["Aegean"], airline_logos: ["https://logos.skyscnr.com/images/airlines/favicon/A3.png"] },
+              { origin: "ATH", destination: "CDG", departure: "2027-01-12T19:00:00", arrival: "2027-01-12T21:35:00", duration_minutes: 215, stops: 0, airlines: ["Aegean"], airline_logos: ["https://logos.skyscnr.com/images/airlines/favicon/A3.png"] },
+            ],
+          },
+          {
+            id: "preview-5",
+            price: "345 €",
+            legs: [
+              { origin: "CDG", destination: "ATH", departure: "2027-01-05T13:00:00", arrival: "2027-01-05T17:10:00", duration_minutes: 190, stops: 0, airlines: ["Air France"] },
+              { origin: "ATH", destination: "CDG", departure: "2027-01-12T08:00:00", arrival: "2027-01-12T10:40:00", duration_minutes: 220, stops: 0, airlines: ["Air France"] },
+            ],
+          },
+        ],
+      };
+      const board = normalizeToolPayloadForCards("skyscanner_search_flights", samplePayload);
+      return sendHtml(res, 200, renderStandaloneBoardHtml(board, { publicBaseUrl: PUBLIC_BASE_URL }));
     }
 
     if (url.pathname.startsWith("/view/") && req.method === "GET") {
