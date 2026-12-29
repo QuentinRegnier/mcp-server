@@ -1,10 +1,17 @@
+import fs from "node:fs";
 import { assertIata, assertIsoDate, errorResult, jsonResult } from "./provider.mjs";
 
 const RAPIDAPI_HOST = process.env.SKYSCANNER_RAPIDAPI_HOST || "sky-scrapper.p.rapidapi.com";
 const FETCH_TIMEOUT_MS = 20000;
+const MIN_REQUEST_INTERVAL_MS = 1350;
+const MAX_429_RETRIES = 2;
+const AIRPORT_CACHE_FILE = "/tmp/skyscanner_airports_cache.json";
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function toSkyscannerDate(isoDate) {
-  // YYYY-MM-DD -> YYMMDD
   return isoDate.slice(2, 4) + isoDate.slice(5, 7) + isoDate.slice(8, 10);
 }
 
@@ -38,7 +45,10 @@ function buildSkyscannerUrl({
 export class SkyscannerProvider {
   constructor() {
     this.name = "skyscanner";
-    this.airportCache = new Map(); // query -> { skyId, entityId, title }
+    this.airportCache = this.loadAirportCache();
+    this.requestQueue = Promise.resolve();
+    this.lastRequestAt = 0;
+    this.lastQuota = null;
     this.tools = [
       {
         name: "skyscanner_search_flights",
@@ -136,7 +146,61 @@ export class SkyscannerProvider {
     return process.env.RAPIDAPI_KEY?.trim() || "";
   }
 
-  async rapidApiGet(path, queryParams) {
+  loadAirportCache() {
+    const cache = new Map();
+    try {
+      if (fs.existsSync(AIRPORT_CACHE_FILE)) {
+        const parsed = JSON.parse(fs.readFileSync(AIRPORT_CACHE_FILE, "utf8"));
+        for (const [k, v] of Object.entries(parsed)) {
+          cache.set(k, v);
+        }
+      }
+    } catch {
+      // Ignore cache corrompu
+    }
+    return cache;
+  }
+
+  saveAirportCache() {
+    try {
+      fs.writeFileSync(
+        AIRPORT_CACHE_FILE,
+        JSON.stringify(Object.fromEntries(this.airportCache.entries())),
+        "utf8"
+      );
+    } catch {
+      // Non bloquant
+    }
+  }
+
+  enqueue(task) {
+    const run = this.requestQueue.then(async () => {
+      const elapsed = Date.now() - this.lastRequestAt;
+      if (elapsed < MIN_REQUEST_INTERVAL_MS) {
+        await sleep(MIN_REQUEST_INTERVAL_MS - elapsed);
+      }
+      this.lastRequestAt = Date.now();
+      return task();
+    });
+    this.requestQueue = run.catch(() => {});
+    return run;
+  }
+
+  captureQuotaHeaders(headers) {
+    const remaining = headers.get("x-ratelimit-requests-remaining");
+    const limit = headers.get("x-ratelimit-requests-limit");
+    const reset = headers.get("x-ratelimit-requests-reset");
+    if (remaining !== null || limit !== null) {
+      this.lastQuota = {
+        remaining: remaining !== null ? Number(remaining) : null,
+        limit: limit !== null ? Number(limit) : null,
+        resetSeconds: reset !== null ? Number(reset) : null,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+  }
+
+  async rapidApiGet(path, queryParams, attempt = 0) {
     const url = new URL(`https://${RAPIDAPI_HOST}${path}`);
     for (const [k, v] of Object.entries(queryParams)) {
       if (v !== undefined && v !== null && v !== "") {
@@ -144,21 +208,55 @@ export class SkyscannerProvider {
       }
     }
 
-    const res = await fetch(url, {
-      method: "GET",
-      headers: {
-        "x-rapidapi-key": this.apiKey,
-        "x-rapidapi-host": RAPIDAPI_HOST,
-      },
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
+    const res = await this.enqueue(() =>
+      fetch(url, {
+        method: "GET",
+        headers: {
+          "x-rapidapi-key": this.apiKey,
+          "x-rapidapi-host": RAPIDAPI_HOST,
+        },
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      })
+    );
 
+    this.captureQuotaHeaders(res.headers);
     const data = await res.json().catch(() => ({}));
+
+    if (res.status === 429) {
+      const remaining = this.lastQuota?.remaining;
+      if (remaining !== null && remaining <= 0) {
+        const err = new Error(
+          `Quota RapidAPI mensuel epuise (remaining=0/${this.lastQuota?.limit ?? "?"}).`
+        );
+        err.statusCode = 429;
+        throw err;
+      }
+
+      if (attempt < MAX_429_RETRIES) {
+        const retryAfterSec = Number(res.headers.get("retry-after"));
+        const delayMs =
+          Number.isFinite(retryAfterSec) && retryAfterSec > 0
+            ? Math.min(retryAfterSec * 1000, 6000)
+            : 2000 * (attempt + 1);
+        await sleep(delayMs);
+        return this.rapidApiGet(path, queryParams, attempt + 1);
+      }
+
+      const err = new Error(
+        `RapidAPI Skyscanner HTTP 429: ${data?.message || "Rate limit depasse"}`
+      );
+      err.statusCode = 429;
+      throw err;
+    }
+
     if (!res.ok) {
-      throw new Error(
+      const err = new Error(
         `RapidAPI Skyscanner HTTP ${res.status}: ${data?.message || res.statusText}`
       );
+      err.statusCode = res.status;
+      throw err;
     }
+
     return data;
   }
 
@@ -188,6 +286,7 @@ export class SkyscannerProvider {
     };
 
     this.airportCache.set(key, resolved);
+    this.saveAirportCache();
     return resolved;
   }
 
@@ -206,6 +305,7 @@ export class SkyscannerProvider {
   }
 
   async callTool(toolName, args = {}) {
+    let fallbackSearchUrl = null;
     try {
       if (toolName === "skyscanner_build_search_url") {
         const origin = assertIata(args.origin, "origin");
@@ -255,7 +355,12 @@ export class SkyscannerProvider {
             subtitle: item?.presentation?.subtitle,
           }));
 
-        return jsonResult({ provider: "skyscanner", query, airports });
+        return jsonResult({
+          provider: "skyscanner",
+          query,
+          quota: this.lastQuota,
+          airports,
+        });
       }
 
       if (toolName === "skyscanner_search_flights") {
@@ -271,7 +376,7 @@ export class SkyscannerProvider {
         const currency = (args.currency || "EUR").toUpperCase();
         const limit = Number.isFinite(Number(args.limit)) ? Math.min(Number(args.limit), 20) : 10;
 
-        const searchUrl = buildSkyscannerUrl({
+        fallbackSearchUrl = buildSkyscannerUrl({
           origin,
           destination,
           departureDate,
@@ -285,17 +390,16 @@ export class SkyscannerProvider {
           return jsonResult({
             provider: "skyscanner",
             live_prices_enabled: false,
-            note: "Configure la variable d'environnement RAPIDAPI_KEY sur Render (plan gratuit 'sky-scrapper' sur RapidAPI) pour activer les tarifs Skyscanner en direct.",
-            search_url: searchUrl,
+            note: "Configure la variable d'environnement RAPIDAPI_KEY sur Render pour activer les tarifs Skyscanner en direct.",
+            search_url: fallbackSearchUrl,
           });
         }
 
-        const [origAirport, destAirport] = await Promise.all([
-          this.resolveAirport(origin),
-          this.resolveAirport(destination),
-        ]);
+        // Resolution sequentielle (et non Promise.all) pour respecter le rate-limit RapidAPI
+        const origAirport = await this.resolveAirport(origin);
+        const destAirport = await this.resolveAirport(destination);
 
-        const raw = await this.rapidApiGet("/api/v2/flights/searchFlights", {
+        const flightParams = {
           originSkyId: origAirport.skyId,
           destinationSkyId: destAirport.skyId,
           originEntityId: origAirport.entityId,
@@ -309,7 +413,18 @@ export class SkyscannerProvider {
           currency,
           market: "fr-FR",
           countryCode: "FR",
-        });
+        };
+
+        let raw;
+        try {
+          raw = await this.rapidApiGet("/api/v2/flights/searchFlights", flightParams);
+        } catch (err) {
+          if (err.statusCode === 404) {
+            raw = await this.rapidApiGet("/api/v1/flights/searchFlights", flightParams);
+          } else {
+            throw err;
+          }
+        }
 
         const itineraries = (raw?.data?.itineraries ?? []).slice(0, limit).map((it) => ({
           id: it.id,
@@ -328,13 +443,14 @@ export class SkyscannerProvider {
         return jsonResult({
           provider: "skyscanner",
           live_prices_enabled: true,
+          quota: this.lastQuota,
           route: {
             origin: origAirport,
             destination: destAirport,
             departure_date: departureDate,
             return_date: returnDate,
           },
-          search_url: searchUrl,
+          search_url: fallbackSearchUrl,
           count: itineraries.length,
           itineraries,
         });
@@ -342,7 +458,11 @@ export class SkyscannerProvider {
 
       return errorResult(`Outil Skyscanner inconnu : ${toolName}`);
     } catch (err) {
-      return errorResult(err.message, { provider: "skyscanner" });
+      return errorResult(err.message, {
+        provider: "skyscanner",
+        quota: this.lastQuota,
+        ...(fallbackSearchUrl ? { search_url: fallbackSearchUrl } : {}),
+      });
     }
   }
 
@@ -354,6 +474,8 @@ export class SkyscannerProvider {
       livePricesEnabled: Boolean(this.apiKey),
       toolsCount: this.tools.length,
       rapidApiHost: RAPIDAPI_HOST,
+      cachedAirports: this.airportCache.size,
+      lastQuota: this.lastQuota,
     };
   }
 }
