@@ -69,7 +69,7 @@ export class SkyscannerProvider {
   constructor() {
     this.name = "skyscanner";
     this.airportCache = this.loadAirportCache();
-    this.searchCache = new Map(); // cacheKey -> { expiresAt, payload }
+    this.searchCache = new Map();
     this.requestQueue = Promise.resolve();
     this.lastRequestAt = 0;
     this.lastQuota = null;
@@ -297,7 +297,9 @@ export class SkyscannerProvider {
 
     const candidates = Array.isArray(data?.data) ? data.data : [];
     if (candidates.length === 0) {
-      throw new Error(`Aucun aeroport Skyscanner trouve pour '${query}'.`);
+      throw new Error(
+        `Aucun aeroport Skyscanner trouve pour '${query}' (api_message=${JSON.stringify(data?.message ?? null)}).`
+      );
     }
 
     const exact =
@@ -318,12 +320,10 @@ export class SkyscannerProvider {
   }
 
   async executeFlightSearch(flightParams) {
-    // Preferer les endpoints "Complete" qui attendent les tarifs live en 1 seule requete
+    // Endpoint v1 documente en priorite, puis v2 en secours si status:false ou 404
     const endpoints = [
-      "/api/v2/flights/searchFlightsWebComplete",
-      "/api/v1/flights/searchFlightsComplete",
-      "/api/v2/flights/searchFlights",
       "/api/v1/flights/searchFlights",
+      "/api/v2/flights/searchFlights",
     ];
 
     let lastRaw = null;
@@ -331,9 +331,18 @@ export class SkyscannerProvider {
 
     for (const ep of endpoints) {
       try {
-        lastRaw = await this.rapidApiGet(ep, flightParams);
+        const res = await this.rapidApiGet(ep, flightParams);
+        lastRaw = res;
         usedEndpoint = ep;
-        break;
+
+        const hasData = Array.isArray(res?.data?.itineraries) && res.data.itineraries.length > 0;
+        if (res?.status !== false || hasData) {
+          break;
+        }
+        // Si status === false, on tente le second endpoint seulement s'il reste assez de quota
+        if (this.lastQuota?.remaining !== null && this.lastQuota.remaining <= 2) {
+          break;
+        }
       } catch (err) {
         if (err.statusCode === 404 || err.statusCode === 410) {
           continue;
@@ -353,6 +362,7 @@ export class SkyscannerProvider {
       : 0;
     const canPoll =
       initialCount === 0 &&
+      lastRaw?.status !== false &&
       ctx.status === "incomplete" &&
       ctx.sessionId &&
       (this.lastQuota?.remaining === null || this.lastQuota?.remaining > 1);
@@ -371,7 +381,7 @@ export class SkyscannerProvider {
           usedEndpoint = `${usedEndpoint} -> searchIncomplete`;
         }
       } catch {
-        // Conserve la premiere reponse si le poll echoue
+        // Conserve la premiere reponse
       }
     }
 
@@ -524,7 +534,11 @@ export class SkyscannerProvider {
         const payload = {
           provider: "skyscanner",
           endpoint_used: endpoint,
+          api_ok: raw?.status ?? null,
           api_status: apiContextStatus,
+          ...(raw?.status === false || itineraries.length === 0
+            ? { api_message: raw?.message ?? null }
+            : {}),
           live_prices_enabled: true,
           quota: this.lastQuota,
           route: {
