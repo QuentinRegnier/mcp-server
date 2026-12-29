@@ -134,6 +134,7 @@ class ConsentAwareFetchIntegration(FetchIntegration):
         params = dict(params)
         if not params.get("hl"):
             params["hl"] = "en"
+        params.setdefault("gl", "fr")
         params.setdefault("tfu", "EgQIABABIgA")
 
         client = create_primp_client()
@@ -536,14 +537,24 @@ def run_search(req):
                     "seat": seat,
                     "passengers": passengers,
                     "currency": currency,
+                    "language": "en",
                 },
             )
+        )
+
+        # Build canonical tfs deep-link so the CTA opens the exact pre-filled search
+        tfs_str = query.to_str() if hasattr(query, "to_str") else None
+        tfs_url = (
+            f"https://www.google.com/travel/flights?tfs={quote(tfs_str, safe='')}"
+            f"&tfu=EgQIABABIgA&hl=fr&curr={quote(currency, safe='')}&gl=fr"
+            if tfs_str
+            else None
         )
 
         html = fetcher.fetch_html(query)
         tolerant_flights, source_tag = tolerant_parse_html(html, currency)
         if tolerant_flights:
-            return tolerant_flights, trip, f"tolerant:{source_tag}", None
+            return tolerant_flights, trip, f"tolerant:{source_tag}", None, tfs_url
 
         debug_info = {
             "source_tag": source_tag,
@@ -552,8 +563,13 @@ def run_search(req):
             "html_len": len(html),
             "has_ds1_literal": "ds:1" in html,
             "bypassed_consent": fetcher.bypassed_consent,
+            "note": (
+                "Google Flights sert une page d'accueil generique ou bloque le SSR depuis "
+                "certaines IP cloud/datacenter sans proxy residentiel. Utilise search_url "
+                "pour ouvrir la recherche pre-remplie ou skyscanner_search_flights."
+            ),
         }
-        return [], trip, f"empty:{source_tag}", debug_info
+        return [], trip, f"empty:{source_tag}", debug_info, tfs_url
 
     # Fallback v2
     FlightData = fast_flights.FlightData
@@ -571,7 +587,7 @@ def run_search(req):
             "fetch_mode": "common",
         },
     )
-    return fast_flights.get_flights(**kwargs), trip, "v2_native", None
+    return fast_flights.get_flights(**kwargs), trip, "v2_native", None, None
 
 
 def main():
@@ -593,7 +609,9 @@ def main():
     search_url = build_google_flights_url(origin, destination, departure_date, return_date)
 
     try:
-        result, trip, parser_used, debug_info = run_search(req)
+        result, trip, parser_used, debug_info, tfs_url = run_search(req)
+        if tfs_url:
+            search_url = tfs_url
     except Exception as exc:
         print(
             json.dumps(

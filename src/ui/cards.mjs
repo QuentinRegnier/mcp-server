@@ -1,14 +1,52 @@
 import { randomBytes } from "node:crypto";
 
-export const MCP_APP_RESOURCE_URI = "ui://unified-travel/cards";
+export const MCP_FLIGHTS_RESOURCE_URI = "ui://unified-travel/flights-cards";
+export const MCP_AIRBNB_MAP_RESOURCE_URI = "ui://unified-travel/airbnb-map";
 export const MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
 
 const MAX_STORED_BOARDS = 100;
 const BOARD_TTL_MS = 60 * 60 * 1000;
 
+export function buildFlightsCspMeta() {
+  return {
+    ui: {
+      csp: {
+        resourceDomains: ["https://logos.skyscnr.com"],
+        connectDomains: [],
+      },
+    },
+  };
+}
+
+export function buildAirbnbMapCspMeta(publicBaseUrl = "https://mcp-server-havc.onrender.com") {
+  const origin = String(publicBaseUrl || "").replace(/\/$/, "");
+  const connectDomains = [
+    "https://*.basemaps.cartocdn.com",
+    "https://tile.openstreetmap.org",
+    "https://overpass-api.de",
+  ];
+  if (/^https?:\/\//i.test(origin)) {
+    connectDomains.push(origin);
+  }
+  return {
+    ui: {
+      csp: {
+        resourceDomains: [
+          "https://unpkg.com",
+          "https://*.basemaps.cartocdn.com",
+          "https://tile.openstreetmap.org",
+          "https://a0.muscache.com",
+          "https://*.muscache.com",
+        ],
+        connectDomains,
+      },
+    },
+  };
+}
+
 export class VisualBoardStore {
   constructor() {
-    this.boards = new Map(); // id -> { createdAt, data }
+    this.boards = new Map();
   }
 
   save(data) {
@@ -42,27 +80,117 @@ export class VisualBoardStore {
   }
 }
 
-function escapeHtml(value) {
-  return String(value ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
-}
-
-function safeHref(url) {
-  const s = String(url || "").trim();
-  if (/^https?:\/\//i.test(s)) return s;
-  return "#";
+function safeJsonForScript(obj) {
+  return JSON.stringify(obj)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
 }
 
 function formatDuration(mins) {
-  if (!Number.isFinite(Number(mins)) || Number(mins) <= 0) return "";
   const total = Number(mins);
+  if (!Number.isFinite(total) || total <= 0) return "";
   const h = Math.floor(total / 60);
   const m = total % 60;
   return h > 0 ? `${h}h ${String(m).padStart(2, "0")}m` : `${m}m`;
+}
+
+function formatFrShortDate(isoOrDt) {
+  if (!isoOrDt) return "";
+  const str = String(isoOrDt).slice(0, 10);
+  const m = str.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return "";
+  const months = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
+  const monthIdx = Number(m[2]) - 1;
+  const day = Number(m[3]);
+  return monthIdx >= 0 && monthIdx < 12 ? `${day} ${months[monthIdx]}` : str;
+}
+
+function formatFrDayDate(isoOrDt) {
+  if (!isoOrDt) return "";
+  const str = String(isoOrDt).slice(0, 10);
+  const m = str.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return "";
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  if (Number.isNaN(d.getTime())) return str;
+  const days = ["dim.", "lun.", "mar.", "mer.", "jeu.", "ven.", "sam."];
+  const months = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
+  return `${days[d.getUTCDay()]} ${d.getUTCDate()} ${months[d.getUTCMonth()]}`;
+}
+
+function diffDays(depIso, retIso) {
+  if (!depIso || !retIso) return null;
+  const d1 = new Date(String(depIso).slice(0, 10) + "T00:00:00Z");
+  const d2 = new Date(String(retIso).slice(0, 10) + "T00:00:00Z");
+  if (Number.isNaN(d1.getTime()) || Number.isNaN(d2.getTime())) return null;
+  const days = Math.round((d2 - d1) / 86400000);
+  return days > 0 ? days : null;
+}
+
+function extractTime(val) {
+  if (!val) return "—";
+  const s = String(val);
+  const isoMatch = s.match(/T(\d{2}:\d{2})/);
+  if (isoMatch) return isoMatch[1];
+  const spaceMatch = s.match(/\b(\d{2}:\d{2})\b/);
+  if (spaceMatch) return spaceMatch[1];
+  return s;
+}
+
+function formatRouteSubtitle(route = {}) {
+  const parts = [];
+  if (route.departure_date && route.return_date) {
+    parts.push(`${formatFrShortDate(route.departure_date)} – ${formatFrShortDate(route.return_date)}`);
+    const days = diffDays(route.departure_date, route.return_date);
+    if (days) parts.push(`${days} jour${days > 1 ? "s" : ""}`);
+  } else if (route.departure_date) {
+    parts.push(`${formatFrShortDate(route.departure_date)} · Aller simple`);
+  }
+  const adults = Number(route.adults || 0);
+  if (adults > 0) parts.push(`${adults} adulte${adults > 1 ? "s" : ""}`);
+  return parts.join(" · ");
+}
+
+function formatRouteTitle(origLabel, origCode, destLabel, destCode) {
+  const cleanOrig = origLabel && origCode && !origLabel.includes(origCode)
+    ? `${origLabel.split(",")[0].trim()} (${origCode})`
+    : origLabel || origCode || "";
+  const cleanDest = destLabel && destCode && !destLabel.includes(destCode)
+    ? `${destLabel.split(",")[0].trim()} (${destCode})`
+    : destLabel || destCode || "";
+  return `${cleanOrig} → ${cleanDest}`;
+}
+
+function extractCompactPrice(rawPrice) {
+  if (rawPrice == null) return "Tarif";
+  const s = String(rawPrice).trim();
+  const eurMatch = s.match(/(\d[\d\s.,]*)\s*(€|EUR)/i);
+  if (eurMatch) return `${eurMatch[1].replace(/\s+/g, " ").trim()} €`;
+  const curMatch = s.match(/([$£])\s*(\d[\d\s.,]*)/);
+  if (curMatch) return `${curMatch[1]}${curMatch[2].trim()}`;
+  const numMatch = s.match(/(\d[\d.,]*)/);
+  if (numMatch && s.length > 14) return `${numMatch[1]} €`;
+  return s.length > 12 ? s.slice(0, 12).trim() : s;
+}
+
+function normalizeBadges(rawBadges) {
+  if (!rawBadges) return [];
+  if (Array.isArray(rawBadges)) {
+    return rawBadges.map((b) => (typeof b === "string" ? b.trim() : b?.text || "")).filter(Boolean);
+  }
+  if (typeof rawBadges === "string") {
+    return rawBadges.split(/[·,|]/).map((s) => s.trim()).filter(Boolean);
+  }
+  return [];
+}
+
+function translateBadge(badge) {
+  const low = badge.toLowerCase();
+  if (low === "guest favorite" || low === "guest favourite") return "Coup de cœur";
+  if (low === "superhost") return "Superhost";
+  return badge;
 }
 
 export function normalizeToolPayloadForCards(toolName, rawPayload) {
@@ -70,450 +198,900 @@ export function normalizeToolPayloadForCards(toolName, rawPayload) {
 
   if (toolName === "google_flights_search" && Array.isArray(rawPayload.flights)) {
     const route = rawPayload.route || {};
+    const orig = route.origin || "";
+    const dest = route.destination || "";
+    const routeTitle = `${orig} → ${dest}`;
+    const subtitle = formatRouteSubtitle(route);
+
     return {
       kind: "flights",
       source: "Google Flights",
-      title: `${route.origin || ""} → ${route.destination || ""}`,
-      subtitle: [
-        route.departure_date,
-        route.return_date ? `→ ${route.return_date}` : "Aller simple",
-        route.adults ? `${route.adults} adulte(s)` : null,
-      ]
-        .filter(Boolean)
-        .join(" · "),
-      searchUrl: rawPayload.search_url,
-      items: rawPayload.flights.map((f) => ({
-        badge: f.is_best ? "Meilleur choix" : null,
-        airline: f.airline || (Array.isArray(f.airlines) ? f.airlines.join(", ") : "Vol"),
-        price: f.price_formatted || (f.price != null ? `${f.price} €` : "Prix sur site"),
-        departure: f.departure_time || f.departure || "—",
-        arrival: f.arrival_time || f.arrival || "—",
-        duration: f.duration || formatDuration(f.duration_minutes) || "—",
-        stops:
-          f.stops === 0
-            ? "Direct"
-            : f.stops != null
-              ? `${f.stops} escale(s)`
-              : "—",
-        url: rawPayload.search_url,
-      })),
+      providerKey: "google_flights",
+      ctaLabel: "Voir sur Google Flights",
+      title: routeTitle,
+      subtitle,
+      searchUrl: rawPayload.search_url || null,
+      items: rawPayload.flights.map((f, idx) => {
+        const airline = f.airline || (Array.isArray(f.airlines) ? f.airlines.join(", ") : "Vol");
+        const rawLegs = Array.isArray(f.legs) && f.legs.length > 0 ? f.legs : null;
+        const legs = rawLegs
+          ? [
+              {
+                origin: rawLegs[0].departure_airport || orig,
+                destination: rawLegs[rawLegs.length - 1].arrival_airport || dest,
+                dateLabel: formatFrDayDate(rawLegs[0].departure_date || route.departure_date),
+                depTime: extractTime(rawLegs[0].departure_time || f.departure_time || f.departure),
+                arrTime: extractTime(rawLegs[rawLegs.length - 1].arrival_time || f.arrival_time || f.arrival),
+                duration: f.duration || formatDuration(f.duration_minutes) || "",
+                stops: f.stops ?? Math.max(0, rawLegs.length - 1),
+                airline,
+                logo: Array.isArray(f.airline_logos) ? f.airline_logos[0] || null : null,
+              },
+            ]
+          : [
+              {
+                origin: orig,
+                destination: dest,
+                dateLabel: formatFrDayDate(f.departure || route.departure_date),
+                depTime: extractTime(f.departure_time || f.departure),
+                arrTime: extractTime(f.arrival_time || f.arrival),
+                duration: f.duration || formatDuration(f.duration_minutes) || "",
+                stops: f.stops ?? null,
+                airline,
+                logo: Array.isArray(f.airline_logos) ? f.airline_logos[0] || null : null,
+              },
+            ];
+
+        return {
+          id: `gf-${idx}`,
+          isBest: Boolean(f.is_best),
+          routeTitle,
+          subtitle,
+          price: f.price_formatted || (f.price != null ? `${f.price} €` : "Voir tarif"),
+          legs,
+          url: rawPayload.search_url || null,
+        };
+      }),
     };
   }
 
   if (toolName === "skyscanner_search_flights" && Array.isArray(rawPayload.itineraries)) {
     const route = rawPayload.route || {};
-    const orig = route.origin?.skyId || route.origin || "";
-    const dest = route.destination?.skyId || route.destination || "";
+    const origCode = route.origin?.skyId || (typeof route.origin === "string" ? route.origin : "");
+    const destCode = route.destination?.skyId || (typeof route.destination === "string" ? route.destination : "");
+    const origName = (route.origin?.title || "").replace(/\s*\([A-Z]{3}\)\s*$/, "");
+    const destName = (route.destination?.title || "").replace(/\s*\([A-Z]{3}\)\s*$/, "");
+    const routeTitle = formatRouteTitle(origName, origCode, destName, destCode);
+    const subtitle = formatRouteSubtitle(route);
+
     return {
       kind: "flights",
       source: "Skyscanner",
-      title: `${orig} → ${dest}`,
-      subtitle: [
-        route.departure_date,
-        route.return_date ? `→ ${route.return_date}` : "Aller simple",
-      ]
-        .filter(Boolean)
-        .join(" · "),
-      searchUrl: rawPayload.search_url,
-      items: rawPayload.itineraries.map((it) => {
-        const leg = it.legs?.[0] || {};
+      providerKey: "skyscanner",
+      ctaLabel: "Voir les dates sur Skyscanner",
+      title: routeTitle,
+      subtitle,
+      searchUrl: rawPayload.search_url || null,
+      items: rawPayload.itineraries.map((it, idx) => {
+        const legs = Array.isArray(it.legs)
+          ? it.legs.map((leg) => ({
+              origin: leg.origin || origCode,
+              destination: leg.destination || destCode,
+              dateLabel: formatFrDayDate(leg.departure),
+              depTime: extractTime(leg.departure),
+              arrTime: extractTime(leg.arrival),
+              duration: formatDuration(leg.duration_minutes),
+              stops: leg.stops ?? null,
+              airline: Array.isArray(leg.airlines) && leg.airlines.length > 0
+                ? leg.airlines.join(", ")
+                : "Compagnie",
+              logo: Array.isArray(leg.airline_logos) && leg.airline_logos.length > 0
+                ? leg.airline_logos[0]
+                : null,
+            }))
+          : [];
+
         return {
-          badge: it.legs?.length > 1 ? "Aller-retour" : "Aller simple",
-          airline: (leg.airlines || []).join(", ") || "Skyscanner",
-          price: it.price || "Voir tarif",
-          departure: leg.departure ? String(leg.departure).slice(11, 16) : "—",
-          arrival: leg.arrival ? String(leg.arrival).slice(11, 16) : "—",
-          duration: formatDuration(leg.duration_minutes) || "—",
-          stops:
-            leg.stops === 0
-              ? "Direct"
-              : leg.stops != null
-                ? `${leg.stops} escale(s)`
-                : "—",
-          url: rawPayload.search_url,
+          id: it.id || `sky-${idx}`,
+          isBest: idx === 0,
+          routeTitle,
+          subtitle,
+          price: it.price || (it.price_raw != null ? `${Math.round(it.price_raw)} €` : "Voir tarif"),
+          legs,
+          url: rawPayload.search_url || null,
         };
       }),
     };
   }
 
   if (toolName === "airbnb_search" && Array.isArray(rawPayload.searchResults)) {
+    const items = rawPayload.searchResults.slice(0, 24).map((item, idx) => {
+      const name =
+        item?.demandStayListing?.description?.name?.localizedStringWithTranslationPreference ||
+        item?.title ||
+        "Logement Airbnb";
+      const priceFull =
+        item?.structuredDisplayPrice?.primaryLine?.accessibilityLabel ||
+        item?.structuredDisplayPrice?.primaryLine?.price ||
+        item?.price ||
+        "Voir tarif";
+      const priceShort = extractCompactPrice(
+        item?.structuredDisplayPrice?.primaryLine?.price || priceFull
+      );
+      const priceDetails =
+        item?.structuredDisplayPrice?.explanationData?.priceDetails ||
+        item?.structuredDisplayPrice?.secondaryLine?.accessibilityLabel ||
+        "";
+      const rating = item?.avgRatingA11yLabel || item?.rating || "";
+      const details = item?.structuredContent?.primaryLine || "";
+      const secondary = item?.structuredContent?.secondaryLine || "";
+      const badges = normalizeBadges(item?.badges).map(translateBadge);
+      const photo =
+        item?.contextualPictures?.[0]?.picture ||
+        item?.thumbnail ||
+        null;
+      const coord = item?.demandStayListing?.location?.coordinate;
+      const lat = Number(coord?.latitude);
+      const lng = Number(coord?.longitude);
+
+      return {
+        id: String(item?.id || `stay-${idx}`),
+        title: name,
+        price: priceFull,
+        priceShort,
+        priceDetails,
+        rating,
+        details,
+        secondary,
+        badges,
+        photo,
+        lat: Number.isFinite(lat) ? lat : null,
+        lng: Number.isFinite(lng) ? lng : null,
+        url: item?.url || rawPayload.searchUrl || null,
+      };
+    });
+
     return {
       kind: "stays",
       source: "Airbnb",
+      providerKey: "airbnb",
       title: "Sélection Airbnb",
       subtitle: `${rawPayload.searchResults.length} logement(s) trouvé(s)`,
-      searchUrl: rawPayload.searchUrl,
-      items: rawPayload.searchResults.slice(0, 15).map((item) => {
-        const name =
-          item?.demandStayListing?.description?.name?.localizedStringWithTranslationPreference ||
-          item?.title ||
-          "Logement Airbnb";
-        const price =
-          item?.structuredDisplayPrice?.primaryLine?.accessibilityLabel ||
-          item?.structuredDisplayPrice?.primaryLine?.price ||
-          item?.price ||
-          "Voir tarif";
-        const rating = item?.avgRatingA11yLabel || item?.rating || "";
-        const details = item?.structuredContent?.primaryLine || "";
-        const badges = item?.badges || "";
-        const photo =
-          item?.contextualPictures?.[0]?.picture ||
-          item?.thumbnail ||
-          null;
-        return {
-          title: name,
-          price,
-          rating,
-          details,
-          badges,
-          photo,
-          url: item?.url || rawPayload.searchUrl,
-        };
-      }),
+      searchUrl: rawPayload.searchUrl || null,
+      items,
     };
   }
 
   return null;
 }
 
-const SHARED_STYLES = `
+const FLIGHTS_STYLES = `
 :root {
+  --bg: #f6f7f9;
+  --card: #ffffff;
+  --text: #111827;
+  --muted: #6b7280;
+  --border: #e5e7eb;
+  --divider: #f1f3f5;
+  --blue: #0062e3;
+  --blue-hover: #004eb5;
+  --green-bg: #ecfdf5;
+  --green-text: #047857;
+  --amber-bg: #fffbeb;
+  --amber-text: #b45309;
+  --shadow: 0 4px 18px rgba(17,24,39,0.06);
+  --nav-bg: #ffffff;
+}
+[data-theme="dark"] {
   --bg: #0f1115;
-  --surface: #181c23;
-  --surface-hover: #1f2530;
-  --border: rgba(255,255,255,0.08);
-  --text: #f3f5f8;
-  --muted: #98a2b3;
-  --accent: #3b82f6;
-  --accent-hover: #2563eb;
-  --green: #10b981;
-  --radius: 14px;
+  --card: #181c23;
+  --text: #f3f4f6;
+  --muted: #9ca3af;
+  --border: #2a303c;
+  --divider: #232833;
+  --green-bg: rgba(16,185,129,0.16);
+  --green-text: #34d399;
+  --amber-bg: rgba(245,158,11,0.16);
+  --amber-text: #fbbf24;
+  --shadow: 0 8px 24px rgba(0,0,0,0.35);
+  --nav-bg: #1f2530;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0f1115;
+    --card: #181c23;
+    --text: #f3f4f6;
+    --muted: #9ca3af;
+    --border: #2a303c;
+    --divider: #232833;
+    --green-bg: rgba(16,185,129,0.16);
+    --green-text: #34d399;
+    --amber-bg: rgba(245,158,11,0.16);
+    --amber-text: #fbbf24;
+    --shadow: 0 8px 24px rgba(0,0,0,0.35);
+    --nav-bg: #1f2530;
+  }
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
 body {
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
   background: var(--bg);
   color: var(--text);
-  padding: 20px;
-  line-height: 1.45;
+  padding: 16px;
+  line-height: 1.4;
 }
-.container { max-width: 960px; margin: 0 auto; }
-.header {
-  display: flex; justify-content: space-between; align-items: center;
-  flex-wrap: wrap; gap: 12px; margin-bottom: 18px;
-  padding-bottom: 14px; border-bottom: 1px solid var(--border);
+.wrap { max-width: 1080px; margin: 0 auto; position: relative; }
+.topbar {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; margin-bottom: 12px;
 }
-.badge-source {
-  display: inline-block; font-size: 11px; font-weight: 600; letter-spacing: .04em;
-  text-transform: uppercase; color: var(--accent);
-  background: rgba(59,130,246,0.14); padding: 4px 10px; border-radius: 999px;
-  margin-bottom: 6px;
+.provider-chip {
+  display: inline-flex; align-items: center; gap: 7px;
+  font-size: 13px; font-weight: 700; color: var(--text);
 }
-h1 { font-size: 20px; font-weight: 700; }
-.subtitle { color: var(--muted); font-size: 13px; margin-top: 2px; }
-.grid {
-  display: grid; gap: 14px;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
-}
-.flight-list { display: flex; flex-direction: column; gap: 12px; }
-.card {
-  background: var(--surface); border: 1px solid var(--border);
-  border-radius: var(--radius); overflow: hidden;
-  transition: transform .15s ease, background .15s ease;
-}
-.card:hover { background: var(--surface-hover); transform: translateY(-1px); }
-.card-body { padding: 16px; display: flex; flex-direction: column; gap: 10px; }
-.flight-row {
-  display: flex; justify-content: space-between; align-items: center;
-  flex-wrap: wrap; gap: 14px; padding: 16px 18px;
-}
-.flight-main { display: flex; flex-direction: column; gap: 4px; min-width: 200px; }
-.airline { font-weight: 600; font-size: 15px; display: flex; align-items: center; gap: 8px; }
-.pill {
-  font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
-  background: rgba(16,185,129,0.16); color: var(--green);
-}
-.times { font-size: 17px; font-weight: 700; letter-spacing: -.01em; }
-.meta { font-size: 13px; color: var(--muted); }
-.flight-cta { display: flex; align-items: center; gap: 14px; margin-left: auto; }
-.price { font-size: 20px; font-weight: 800; color: #fff; white-space: nowrap; }
-.btn {
+.provider-dot {
+  width: 22px; height: 22px; border-radius: 7px;
   display: inline-flex; align-items: center; justify-content: center;
-  background: var(--accent); color: #fff; text-decoration: none;
-  font-size: 13px; font-weight: 600; padding: 9px 15px; border-radius: 10px;
-  white-space: nowrap; transition: background .15s ease;
+  background: var(--blue); color: #fff; font-size: 12px; font-weight: 800;
 }
-.btn:hover { background: var(--accent-hover); }
-.btn-ghost {
-  background: transparent; border: 1px solid var(--border); color: var(--text);
+.provider-dot.google { background: #1a73e8; }
+.theme-btn {
+  background: var(--card); color: var(--muted); border: 1px solid var(--border);
+  border-radius: 999px; width: 32px; height: 32px; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center; font-size: 14px;
 }
-.btn-ghost:hover { background: rgba(255,255,255,0.06); }
-.stay-img {
-  width: 100%; height: 170px; object-fit: cover; display: block;
-  background: #232936;
+.carousel-shell { position: relative; }
+.carousel {
+  display: flex; gap: 14px; overflow-x: auto; scroll-snap-type: x mandatory;
+  padding: 4px 2px 12px; scrollbar-width: none; scroll-behavior: smooth;
 }
-.stay-title { font-size: 15px; font-weight: 600; }
-.stay-footer {
-  display: flex; justify-content: space-between; align-items: center;
-  margin-top: auto; padding-top: 8px; border-top: 1px solid var(--border);
+.carousel::-webkit-scrollbar { display: none; }
+.f-card {
+  flex: 0 0 min(420px, 86vw);
+  scroll-snap-align: start;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 18px;
+  box-shadow: var(--shadow);
+  display: flex; flex-direction: column; gap: 14px;
 }
+.f-head {
+  display: flex; justify-content: space-between; align-items: flex-start; gap: 12px;
+}
+.f-route { font-size: 15px; font-weight: 700; color: var(--text); line-height: 1.3; }
+.f-sub { font-size: 12.5px; color: var(--muted); margin-top: 3px; }
+.f-price-box { text-align: right; flex-shrink: 0; }
+.f-from { font-size: 11px; color: var(--muted); font-weight: 500; }
+.f-price { font-size: 24px; font-weight: 800; letter-spacing: -0.02em; line-height: 1.1; color: var(--text); }
+.f-pp { font-size: 11px; color: var(--muted); }
+.divider { height: 1px; background: var(--divider); }
+.legs { display: flex; flex-direction: column; gap: 12px; }
+.leg {
+  display: flex; align-items: center; gap: 11px;
+}
+.airline-logo {
+  width: 34px; height: 34px; border-radius: 9px; object-fit: contain;
+  border: 1px solid var(--border); background: #fff; flex-shrink: 0; padding: 3px;
+}
+.airline-mono {
+  width: 34px; height: 34px; border-radius: 9px; flex-shrink: 0;
+  background: #e8f0fe; color: #0062e3; font-weight: 800; font-size: 12px;
+  display: flex; align-items: center; justify-content: center;
+}
+.leg-info { flex: 1; min-width: 0; }
+.leg-time { font-size: 13.5px; font-weight: 700; color: var(--text); }
+.leg-meta { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.stop-badge {
+  font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px;
+  white-space: nowrap; flex-shrink: 0;
+}
+.stop-direct { background: var(--green-bg); color: var(--green-text); }
+.stop-layover { background: var(--amber-bg); color: var(--amber-text); }
+.cta-pill {
+  margin-top: auto;
+  display: flex; align-items: center; justify-content: center;
+  width: 100%; height: 42px; border-radius: 999px;
+  background: var(--blue); color: #fff; text-decoration: none;
+  font-size: 13.5px; font-weight: 700; transition: background .15s ease;
+}
+.cta-pill:hover { background: var(--blue-hover); }
+.nav-btn {
+  position: absolute; top: 50%; transform: translateY(-50%);
+  width: 38px; height: 38px; border-radius: 999px;
+  background: var(--nav-bg); color: var(--text); border: 1px solid var(--border);
+  box-shadow: 0 4px 12px rgba(0,0,0,0.12); cursor: pointer;
+  display: flex; align-items: center; justify-content: center; font-size: 16px; font-weight: 700;
+  z-index: 5;
+}
+.nav-btn.prev { left: -12px; }
+.nav-btn.next { right: -12px; }
+@media (max-width: 600px) { .nav-btn { display: none; } }
 .empty {
   padding: 28px; text-align: center; color: var(--muted);
-  background: var(--surface); border-radius: var(--radius); border: 1px solid var(--border);
+  background: var(--card); border-radius: 16px; border: 1px solid var(--border);
 }
 `;
 
-export function renderStandaloneBoardHtml(board) {
-  const headerBtn = board.searchUrl
-    ? `<a class="btn btn-ghost" href="${escapeHtml(safeHref(board.searchUrl))}" target="_blank" rel="noopener noreferrer">Ouvrir sur ${escapeHtml(board.source)} ↗</a>`
-    : "";
+const FLIGHTS_CLIENT_SCRIPT = `
+function esc(v) {
+  return String(v ?? "")
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function safeHref(url) {
+  const s = String(url || "").trim();
+  return /^https?:\\/\\//i.test(s) ? s : "#";
+}
+function initials(name) {
+  const words = String(name || "V").trim().split(/\\s+/).filter(Boolean);
+  if (words.length >= 2) return (words[0][0] + words[1][0]).toUpperCase();
+  return (words[0] || "V").slice(0, 2).toUpperCase();
+}
+function stopBadge(stops) {
+  if (stops === 0) return '<span class="stop-badge stop-direct">Direct</span>';
+  if (stops === 1) return '<span class="stop-badge stop-layover">1 escale</span>';
+  if (stops != null && stops > 1) return '<span class="stop-badge stop-layover">' + esc(stops) + ' escales</span>';
+  return '';
+}
+function toggleTheme() {
+  const root = document.documentElement;
+  const cur = root.getAttribute("data-theme");
+  const isDark = cur === "dark" || (!cur && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  root.setAttribute("data-theme", isDark ? "light" : "dark");
+}
+function renderFlightsBoard(board) {
+  const mount = document.getElementById("root");
+  if (!board || !Array.isArray(board.items) || board.items.length === 0) {
+    mount.innerHTML = '<div class="empty">Aucun vol trouvé pour ces critères.</div>';
+    return;
+  }
+  const isGoogle = board.providerKey === "google_flights";
+  const ctaText = board.ctaLabel || (isGoogle ? "Voir sur Google Flights" : "Voir les dates sur Skyscanner");
+  const cardsHtml = board.items.map((item) => {
+    const legsHtml = (item.legs || []).map((leg) => {
+      const safeLogo = leg.logo ? safeHref(leg.logo) : "#";
+      const logoHtml = safeLogo !== "#"
+        ? '<img class="airline-logo" src="' + esc(safeLogo) + '" alt="' + esc(leg.airline) + '" loading="lazy" onerror="this.style.display=\\'none\\'" />'
+        : '<div class="airline-mono">' + esc(initials(leg.airline)) + '</div>';
+      const datePart = leg.dateLabel ? esc(leg.dateLabel) + " · " : "";
+      const metaParts = [esc(leg.origin) + " → " + esc(leg.destination) + " avec " + esc(leg.airline)];
+      if (leg.duration) metaParts.push(esc(leg.duration));
+      return '<div class="leg">' + logoHtml +
+        '<div class="leg-info">' +
+          '<div class="leg-time">' + datePart + esc(leg.depTime) + ' → ' + esc(leg.arrTime) + '</div>' +
+          '<div class="leg-meta">' + metaParts.join(" · ") + '</div>' +
+        '</div>' +
+        stopBadge(leg.stops) +
+      '</div>';
+    }).join("");
+    const href = safeHref(item.url || board.searchUrl);
+    return '<article class="f-card">' +
+      '<div class="f-head">' +
+        '<div>' +
+          '<div class="f-route">' + esc(item.routeTitle || board.title) + '</div>' +
+          '<div class="f-sub">' + esc(item.subtitle || board.subtitle) + '</div>' +
+        '</div>' +
+        '<div class="f-price-box">' +
+          '<div class="f-from">Dès</div>' +
+          '<div class="f-price">' + esc(item.price) + '</div>' +
+          '<div class="f-pp">Par personne</div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="divider"></div>' +
+      '<div class="legs">' + legsHtml + '</div>' +
+      '<a class="cta-pill" href="' + esc(href) + '" target="_blank" rel="noopener noreferrer">' + esc(ctaText) + '</a>' +
+    '</article>';
+  }).join("");
 
-  let contentHtml = "";
-  if (!board.items || board.items.length === 0) {
-    contentHtml = `<div class="empty">Aucun résultat trouvé pour ces critères.</div>`;
-  } else if (board.kind === "flights") {
-    contentHtml = `<div class="flight-list">${board.items
-      .map(
-        (f) => `
-      <div class="card flight-row">
-        <div class="flight-main">
-          <div class="airline">
-            <span>${escapeHtml(f.airline)}</span>
-            ${f.badge ? `<span class="pill">${escapeHtml(f.badge)}</span>` : ""}
-          </div>
-          <div class="times">${escapeHtml(f.departure)} → ${escapeHtml(f.arrival)}</div>
-          <div class="meta">${escapeHtml(f.duration)} · ${escapeHtml(f.stops)}</div>
-        </div>
-        <div class="flight-cta">
-          <div class="price">${escapeHtml(f.price)}</div>
-          <a class="btn" href="${escapeHtml(safeHref(f.url))}" target="_blank" rel="noopener noreferrer">Voir le vol</a>
-        </div>
-      </div>`
-      )
-      .join("")}</div>`;
-  } else {
-    contentHtml = `<div class="grid">${board.items
-      .map(
-        (s) => `
-      <div class="card">
-        ${s.photo ? `<img class="stay-img" src="${escapeHtml(safeHref(s.photo))}" alt="${escapeHtml(s.title)}" loading="lazy" />` : ""}
-        <div class="card-body">
-          <div class="stay-title">${escapeHtml(s.title)}</div>
-          ${s.details ? `<div class="meta">${escapeHtml(s.details)}</div>` : ""}
-          ${s.rating ? `<div class="meta">★ ${escapeHtml(s.rating)}</div>` : ""}
-          ${s.badges ? `<span class="pill" style="align-self:flex-start">${escapeHtml(s.badges)}</span>` : ""}
-          <div class="stay-footer">
-            <div class="price" style="font-size:16px;">${escapeHtml(s.price)}</div>
-            <a class="btn" href="${escapeHtml(safeHref(s.url))}" target="_blank" rel="noopener noreferrer">Voir l'annonce</a>
-          </div>
-        </div>
-      </div>`
-      )
-      .join("")}</div>`;
+  mount.innerHTML =
+    '<div class="topbar">' +
+      '<div class="provider-chip">' +
+        '<span class="provider-dot ' + (isGoogle ? "google" : "") + '">' + (isGoogle ? "G" : "S") + '</span>' +
+        '<span>' + esc(board.source || "Vols") + '</span>' +
+      '</div>' +
+      '<button class="theme-btn" type="button" onclick="toggleTheme()" title="Clair / Sombre">◐</button>' +
+    '</div>' +
+    '<div class="carousel-shell">' +
+      '<button class="nav-btn prev" type="button" aria-label="Précédent" onclick="scrollCarousel(-1)">←</button>' +
+      '<div class="carousel" id="carousel">' + cardsHtml + '</div>' +
+      '<button class="nav-btn next" type="button" aria-label="Suivant" onclick="scrollCarousel(1)">→</button>' +
+    '</div>';
+}
+function scrollCarousel(dir) {
+  const el = document.getElementById("carousel");
+  if (!el) return;
+  el.scrollBy({ left: dir * 434, behavior: "smooth" });
+}
+`;
+
+const AIRBNB_MAP_STYLES = `
+:root {
+  --bg: #f6f7f9;
+  --card: #ffffff;
+  --text: #111827;
+  --muted: #6b7280;
+  --border: #e5e7eb;
+  --blue: #0062e3;
+  --blue-hover: #004eb5;
+  --accent-bg: #eff6ff;
+  --pill-bg: #ffffff;
+  --pill-text: #111827;
+  --pill-active-bg: #111827;
+  --pill-active-text: #ffffff;
+  --badge-bg: #f3f4f6;
+  --badge-text: #374151;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: 100%; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
+.app { display: flex; flex-direction: column; height: 100vh; min-height: 520px; }
+.topbar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 10px 16px; background: var(--card); border-bottom: 1px solid var(--border);
+  flex-shrink: 0; flex-wrap: wrap;
+}
+.brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 14px; }
+.brand-dot { width: 22px; height: 22px; border-radius: 7px; background: #ff385c; color: #fff; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 800; }
+.subtitle { font-size: 12px; color: var(--muted); font-weight: 400; }
+.poi-bar {
+  display: none; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 8px 16px; background: var(--accent-bg); border-bottom: 1px solid #bfdbfe;
+  font-size: 12.5px; flex-shrink: 0;
+}
+.poi-bar.active { display: flex; }
+.radius-chip {
+  border: 1px solid #bfdbfe; background: #fff; color: #1e40af;
+  border-radius: 999px; padding: 3px 9px; font-size: 11.5px; font-weight: 600; cursor: pointer;
+}
+.radius-chip.active { background: #0062e3; color: #fff; border-color: #0062e3; }
+.reset-btn {
+  margin-left: auto; border: 1px solid var(--border); background: #fff; color: var(--text);
+  border-radius: 999px; padding: 3px 10px; font-size: 11.5px; font-weight: 600; cursor: pointer;
+}
+.main { display: flex; flex: 1; min-height: 0; }
+.map-pane { flex: 0 0 60%; position: relative; min-height: 240px; }
+#map { width: 100%; height: 100%; }
+.list-pane {
+  flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px;
+  border-left: 1px solid var(--border); background: var(--bg);
+}
+.s-card {
+  background: var(--card); border: 1.5px solid var(--border); border-radius: 14px;
+  overflow: hidden; cursor: pointer; transition: border-color .15s ease, box-shadow .15s ease;
+  display: flex; flex-direction: column;
+}
+.s-card:hover { border-color: #93c5fd; }
+.s-card.active { border-color: #111827; box-shadow: 0 4px 16px rgba(17,24,39,0.12); }
+.s-img { width: 100%; height: 145px; object-fit: cover; display: block; background: #e5e7eb; }
+.s-body { padding: 13px; display: flex; flex-direction: column; gap: 6px; }
+.s-badges { display: flex; flex-wrap: wrap; gap: 5px; }
+.s-badge {
+  font-size: 10.5px; font-weight: 700; padding: 2px 8px; border-radius: 999px;
+  background: var(--badge-bg); color: var(--badge-text);
+}
+.s-badge.fav { background: #fef2f2; color: #be123c; }
+.s-badge.dist { background: #eff6ff; color: #1d4ed8; }
+.s-title { font-size: 14px; font-weight: 700; line-height: 1.3; }
+.s-meta { font-size: 12px; color: var(--muted); }
+.s-footer {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  margin-top: 6px; padding-top: 8px; border-top: 1px solid #f1f3f5;
+}
+.s-price { font-size: 15px; font-weight: 800; color: var(--text); }
+.s-price-sub { font-size: 11px; color: var(--muted); }
+.s-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  background: var(--blue); color: #fff; text-decoration: none;
+  font-size: 12px; font-weight: 700; padding: 7px 13px; border-radius: 999px; white-space: nowrap;
+}
+.s-btn:hover { background: var(--blue-hover); }
+.price-pill {
+  background: var(--pill-bg); color: var(--pill-text); border: 1.5px solid rgba(17,24,39,0.16);
+  border-radius: 999px; padding: 4px 9px; font-size: 12px; font-weight: 800;
+  white-space: nowrap; box-shadow: 0 2px 8px rgba(0,0,0,0.18);
+  transition: transform .12s ease, background .12s ease;
+}
+.price-pill.active {
+  background: var(--pill-active-bg); color: var(--pill-active-text);
+  transform: scale(1.12); border-color: #111827; z-index: 900 !important;
+}
+.poi-pin {
+  width: 24px; height: 24px; border-radius: 999px; border: 2px solid #fff;
+  box-shadow: 0 2px 6px rgba(0,0,0,0.28); display: flex; align-items: center; justify-content: center;
+  color: #fff; font-size: 11px; font-weight: 800;
+}
+.link-ghost {
+  font-size: 12px; font-weight: 600; color: var(--blue); text-decoration: none;
+  border: 1px solid #bfdbfe; padding: 5px 11px; border-radius: 999px; background: #fff;
+}
+.empty { padding: 24px; text-align: center; color: var(--muted); font-size: 13px; }
+@media (max-width: 760px) {
+  .main { flex-direction: column; }
+  .map-pane { flex: 0 0 48%; width: 100%; }
+  .list-pane {
+    flex: 1; flex-direction: row; overflow-x: auto; overflow-y: hidden;
+    scroll-snap-type: x mandatory; border-left: none; border-top: 1px solid var(--border);
+  }
+  .s-card { flex: 0 0 80vw; scroll-snap-align: start; overflow-y: auto; }
+}
+`;
+
+const AIRBNB_MAP_CLIENT_SCRIPT = `
+function esc(v) {
+  return String(v ?? "")
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function safeHref(url) {
+  const s = String(url || "").trim();
+  return /^https?:\\/\\//i.test(s) ? s : "#";
+}
+function haversineKm(lat1, lon1, lat2, lon2) {
+  const R = 6371;
+  const toRad = (d) => d * Math.PI / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+let state = {
+  board: null,
+  map: null,
+  stayMarkers: new Map(),
+  poiMarkers: [],
+  activeStayId: null,
+  activePoi: null,
+  radiusKm: 0,
+  radiusCircle: null,
+  apiBase: "",
+};
+
+function jitterCoords(items) {
+  const counts = new Map();
+  return items.map((it) => {
+    if (it.lat == null || it.lng == null) return { ...it, mapLat: null, mapLng: null };
+    const key = it.lat.toFixed(4) + "," + it.lng.toFixed(4);
+    const n = counts.get(key) || 0;
+    counts.set(key, n + 1);
+    if (n === 0) return { ...it, mapLat: it.lat, mapLng: it.lng };
+    const angle = n * 2.1;
+    const dist = 0.00045 * Math.ceil(n / 2);
+    return { ...it, mapLat: it.lat + Math.sin(angle) * dist, mapLng: it.lng + Math.cos(angle) * dist };
+  });
+}
+
+function getFilteredStays() {
+  const items = state.board?.items || [];
+  if (!state.activePoi) return items;
+  const withDist = items.map((it) => ({
+    ...it,
+    distanceKm: (it.lat != null && it.lng != null)
+      ? haversineKm(state.activePoi.lat, state.activePoi.lng, it.lat, it.lng)
+      : null,
+  }));
+  withDist.sort((a, b) => (a.distanceKm ?? 999) - (b.distanceKm ?? 999));
+  if (state.radiusKm > 0) {
+    return withDist.filter((it) => it.distanceKm != null && it.distanceKm <= state.radiusKm);
+  }
+  return withDist;
+}
+
+function renderCards() {
+  const pane = document.getElementById("list-pane");
+  if (!pane) return;
+  const stays = getFilteredStays();
+  if (stays.length === 0) {
+    pane.innerHTML = '<div class="empty">Aucun logement dans ce rayon. Élargis la sélection ou clique sur Réinitialiser.</div>';
+    return;
+  }
+  pane.innerHTML = stays.map((s) => {
+    const safePhoto = s.photo ? safeHref(s.photo) : "#";
+    const imgHtml = safePhoto !== "#" ? '<img class="s-img" src="' + esc(safePhoto) + '" alt="' + esc(s.title) + '" loading="lazy" />' : '';
+    const badgesHtml = (s.badges || []).map((b) =>
+      '<span class="s-badge ' + (/coup|fav/i.test(b) ? "fav" : "") + '">' + esc(b) + '</span>'
+    ).join("") + (s.distanceKm != null ? '<span class="s-badge dist">à ' + s.distanceKm.toFixed(1).replace(".", ",") + ' km</span>' : "");
+    return '<article class="s-card ' + (state.activeStayId === s.id ? "active" : "") + '" data-id="' + esc(s.id) + '">' +
+      imgHtml +
+      '<div class="s-body">' +
+        (badgesHtml ? '<div class="s-badges">' + badgesHtml + '</div>' : '') +
+        '<div class="s-title">' + esc(s.title) + '</div>' +
+        (s.details ? '<div class="s-meta">' + esc(s.details) + '</div>' : '') +
+        (s.secondary ? '<div class="s-meta">' + esc(s.secondary) + '</div>' : '') +
+        (s.rating ? '<div class="s-meta">★ ' + esc(s.rating) + '</div>' : '') +
+        '<div class="s-footer">' +
+          '<div><div class="s-price">' + esc(s.price) + '</div>' +
+            (s.priceDetails ? '<div class="s-price-sub">' + esc(s.priceDetails) + '</div>' : '') +
+          '</div>' +
+          '<a class="s-btn" href="' + esc(safeHref(s.url || state.board?.searchUrl)) + '" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">Voir sur Airbnb</a>' +
+        '</div>' +
+      '</div>' +
+    '</article>';
+  }).join("");
+
+  pane.querySelectorAll(".s-card").forEach((el) => {
+    el.addEventListener("click", () => selectStay(el.getAttribute("data-id"), true));
+  });
+}
+
+function selectStay(id, panMap) {
+  state.activeStayId = id;
+  document.querySelectorAll(".s-card").forEach((el) => {
+    const active = el.getAttribute("data-id") === id;
+    el.classList.toggle("active", active);
+    if (active && !panMap) el.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
+  });
+  state.stayMarkers.forEach((entry, key) => {
+    const el = entry.marker.getElement()?.querySelector(".price-pill");
+    if (el) el.classList.toggle("active", key === id);
+    if (key === id && panMap) {
+      entry.marker.openPopup();
+      if (state.map) state.map.panTo(entry.marker.getLatLng(), { animate: true });
+    }
+  });
+}
+
+function updatePoiBar() {
+  const bar = document.getElementById("poi-bar");
+  if (!bar) return;
+  if (!state.activePoi) {
+    bar.classList.remove("active");
+    if (state.radiusCircle && state.map) {
+      state.map.removeLayer(state.radiusCircle);
+      state.radiusCircle = null;
+    }
+    return;
+  }
+  bar.classList.add("active");
+  const nameEl = document.getElementById("poi-name");
+  if (nameEl) nameEl.textContent = state.activePoi.name;
+  document.querySelectorAll(".radius-chip").forEach((btn) => {
+    btn.classList.toggle("active", Number(btn.getAttribute("data-km")) === state.radiusKm);
+  });
+  if (state.radiusCircle && state.map) {
+    state.map.removeLayer(state.radiusCircle);
+    state.radiusCircle = null;
+  }
+  if (state.radiusKm > 0 && state.map) {
+    state.radiusCircle = L.circle([state.activePoi.lat, state.activePoi.lng], {
+      radius: state.radiusKm * 1000,
+      color: "#0062e3", fillColor: "#3b82f6", fillOpacity: 0.1, weight: 1.5,
+    }).addTo(state.map);
+  }
+}
+
+function setRadius(km) {
+  state.radiusKm = km;
+  updatePoiBar();
+  renderCards();
+}
+
+function resetPoi() {
+  state.activePoi = null;
+  state.radiusKm = 0;
+  updatePoiBar();
+  renderCards();
+}
+
+async function loadPois(lat, lng) {
+  if (!state.map) return;
+  try {
+    const base = state.apiBase || "";
+    const res = await fetch(base + "/api/pois?lat=" + encodeURIComponent(lat) + "&lng=" + encodeURIComponent(lng) + "&radius=3500");
+    if (!res.ok) return;
+    const data = await res.json();
+    const pois = Array.isArray(data?.pois) ? data.pois : [];
+    const symbols = { monument: "M", museum: "A", district: "Q", beach: "P", transit: "T" };
+    pois.forEach((poi) => {
+      const icon = L.divIcon({
+        className: "",
+        html: '<div class="poi-pin" style="background:' + esc(poi.color || "#d97706") + '" title="' + esc(poi.name) + '">' + esc(symbols[poi.category] || "★") + '</div>',
+        iconSize: [24, 24],
+        iconAnchor: [12, 12],
+      });
+      const marker = L.marker([poi.lat, poi.lng], { icon }).addTo(state.map);
+      marker.bindTooltip(esc(poi.name) + " · " + esc(poi.categoryLabel || "POI"));
+      marker.on("click", () => {
+        state.activePoi = poi;
+        if (state.radiusKm === 0) state.radiusKm = 3;
+        updatePoiBar();
+        renderCards();
+      });
+      state.poiMarkers.push(marker);
+    });
+  } catch {}
+}
+
+function renderAirbnbBoard(board, apiBase) {
+  state.board = board;
+  state.apiBase = apiBase || "";
+  state.activePoi = null;
+  state.radiusKm = 0;
+  state.activeStayId = null;
+
+  const mount = document.getElementById("root");
+  const openBtn = board.searchUrl
+    ? '<a class="link-ghost" href="' + esc(safeHref(board.searchUrl)) + '" target="_blank" rel="noopener noreferrer">Ouvrir sur Airbnb ↗</a>'
+    : '';
+
+  mount.innerHTML =
+    '<div class="app">' +
+      '<div class="topbar">' +
+        '<div class="brand"><span class="brand-dot">A</span><span>' + esc(board.title || "Sélection Airbnb") + '</span><span class="subtitle">' + esc(board.subtitle || "") + '</span></div>' +
+        openBtn +
+      '</div>' +
+      '<div class="poi-bar" id="poi-bar">' +
+        '<span>Logements près de : <strong id="poi-name"></strong></span>' +
+        '<button class="radius-chip" data-km="1" onclick="setRadius(1)">1 km</button>' +
+        '<button class="radius-chip active" data-km="3" onclick="setRadius(3)">3 km</button>' +
+        '<button class="radius-chip" data-km="5" onclick="setRadius(5)">5 km</button>' +
+        '<button class="radius-chip" data-km="0" onclick="setRadius(0)">Tous</button>' +
+        '<button class="reset-btn" onclick="resetPoi()">Réinitialiser</button>' +
+      '</div>' +
+      '<div class="main">' +
+        '<div class="map-pane"><div id="map"></div></div>' +
+        '<div class="list-pane" id="list-pane"></div>' +
+      '</div>' +
+    '</div>';
+
+  renderCards();
+
+  if (typeof L === "undefined") {
+    document.getElementById("map").innerHTML = '<div class="empty">Carte Leaflet indisponible.</div>';
+    return;
   }
 
-  return `<!DOCTYPE html>
+  const withCoords = jitterCoords(board.items || []).filter((it) => it.mapLat != null && it.mapLng != null);
+  const map = L.map("map", { zoomControl: true });
+  state.map = map;
+  L.tileLayer("https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png", {
+    attribution: '&copy; OpenStreetMap &copy; CARTO',
+    maxZoom: 19,
+  }).addTo(map);
+
+  if (withCoords.length > 0) {
+    const bounds = [];
+    let sumLat = 0, sumLng = 0;
+    withCoords.forEach((s) => {
+      sumLat += s.lat;
+      sumLng += s.lng;
+      const icon = L.divIcon({
+        className: "",
+        html: '<div class="price-pill">' + esc(s.priceShort || s.price) + '</div>',
+        iconSize: null,
+        iconAnchor: [24, 14],
+      });
+      const marker = L.marker([s.mapLat, s.mapLng], { icon }).addTo(map);
+      marker.bindPopup(
+        '<div style="font-family:sans-serif;min-width:170px">' +
+          '<strong>' + esc(s.title) + '</strong><br/>' +
+          '<span style="color:#6b7280;font-size:12px">' + esc(s.details || "") + '</span><br/>' +
+          '<strong>' + esc(s.price) + '</strong> · <a href="' + esc(safeHref(s.url || board.searchUrl)) + '" target="_blank" rel="noopener noreferrer">Voir</a>' +
+        '</div>'
+      );
+      marker.on("click", () => selectStay(s.id, false));
+      state.stayMarkers.set(s.id, { marker, data: s });
+      bounds.push([s.mapLat, s.mapLng]);
+    });
+    map.fitBounds(bounds, { padding: [42, 42], maxZoom: 15 });
+    loadPois(sumLat / withCoords.length, sumLng / withCoords.length);
+  } else {
+    map.setView([37.9838, 23.7275], 12);
+  }
+}
+`;
+
+export function renderStandaloneBoardHtml(board, { publicBaseUrl = "" } = {}) {
+  const safeData = safeJsonForScript(board);
+  if (board?.kind === "stays") {
+    return `<!DOCTYPE html>
 <html lang="fr">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${escapeHtml(board.source)} — ${escapeHtml(board.title)}</title>
-  <style>${SHARED_STYLES}</style>
+  <title>${board.source || "Airbnb"} — Carte interactive</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
+  <style>${AIRBNB_MAP_STYLES}</style>
 </head>
 <body>
-  <div class="container">
-    <div class="header">
-      <div>
-        <div class="badge-source">${escapeHtml(board.source)}</div>
-        <h1>${escapeHtml(board.title)}</h1>
-        <div class="subtitle">${escapeHtml(board.subtitle)}</div>
-      </div>
-      ${headerBtn}
-    </div>
-    ${contentHtml}
-  </div>
+  <div id="root"></div>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script>${AIRBNB_MAP_CLIENT_SCRIPT}</script>
+  <script>
+    const INITIAL_BOARD = ${safeData};
+    renderAirbnbBoard(INITIAL_BOARD, ${safeJsonForScript("")});
+  </script>
+</body>
+</html>`;
+  }
+
+  return `<!DOCTYPE html>
+<html lang="fr" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Vols — ${board?.source || "Comparateur"}</title>
+  <style>${FLIGHTS_STYLES}</style>
+</head>
+<body>
+  <div id="root" class="wrap"></div>
+  <script>${FLIGHTS_CLIENT_SCRIPT}</script>
+  <script>
+    renderFlightsBoard(${safeData});
+  </script>
 </body>
 </html>`;
 }
 
-export function renderMcpAppWidgetHtml() {
-  // Vue interactive standard MCP Apps (SEP-1865) pour les hotes compatibles (Gemini Enterprise, Claude Desktop, Cursor, VS Code)
+export function renderFlightsWidgetHtml() {
+  return `<!DOCTYPE html>
+<html lang="fr" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Flights Cards</title>
+  <style>${FLIGHTS_STYLES}</style>
+</head>
+<body>
+  <div id="root" class="wrap"><div class="empty">Chargement des vols...</div></div>
+  <script>${FLIGHTS_CLIENT_SCRIPT}</script>
+  <script>
+    function handlePayload(p) {
+      if (!p || typeof p !== "object") return;
+      if (p.board && p.board.kind === "flights") { renderFlightsBoard(p.board); return; }
+      if (p.kind === "flights") { renderFlightsBoard(p); return; }
+    }
+    window.addEventListener("message", (event) => {
+      const msg = event.data;
+      if (!msg || typeof msg !== "object") return;
+      if (msg.method === "ui/notifications/tool-result" && msg.params) {
+        if (msg.params.structuredContent) { handlePayload(msg.params.structuredContent); return; }
+        const textBlock = msg.params?.content?.find?.((c) => c.type === "text")?.text;
+        if (textBlock) { try { handlePayload(JSON.parse(textBlock)); } catch {} }
+      }
+    });
+    window.parent?.postMessage({
+      jsonrpc: "2.0", id: 1, method: "ui/initialize",
+      params: { appInfo: { name: "unified-travel-flights-cards", version: "2.1.0" }, capabilities: {} }
+    }, "*");
+  </script>
+</body>
+</html>`;
+}
+
+export function renderAirbnbMapWidgetHtml({ publicBaseUrl = "https://mcp-server-havc.onrender.com" } = {}) {
+  const apiBase = String(publicBaseUrl || "").replace(/\/$/, "");
   return `<!DOCTYPE html>
 <html lang="fr">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Travel Cards</title>
-  <style>${SHARED_STYLES}</style>
+  <title>Airbnb Interactive Map</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
+  <style>${AIRBNB_MAP_STYLES}</style>
 </head>
 <body>
-  <div id="root" class="container">
-    <div class="empty">Chargement des cartes de voyage...</div>
-  </div>
+  <div id="root"><div class="empty">Chargement de la carte Airbnb...</div></div>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script>${AIRBNB_MAP_CLIENT_SCRIPT}</script>
   <script>
-    const root = document.getElementById("root");
-    function esc(v) {
-      return String(v ?? "")
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;")
-        .replace(/'/g, "&#39;");
+    const API_BASE = ${safeJsonForScript(apiBase)};
+    function handlePayload(p) {
+      if (!p || typeof p !== "object") return;
+      if (p.board && p.board.kind === "stays") { renderAirbnbBoard(p.board, API_BASE); return; }
+      if (p.kind === "stays") { renderAirbnbBoard(p, API_BASE); return; }
     }
-    function safeHref(url) {
-      const s = String(url || "").trim();
-      return /^https?:\/\//i.test(s) ? s : "#";
-    }
-    function fmtDuration(mins) {
-      if (!Number.isFinite(Number(mins)) || Number(mins) <= 0) return "";
-      const total = Number(mins);
-      const h = Math.floor(total / 60);
-      const m = total % 60;
-      return h > 0 ? h + "h " + String(m).padStart(2, "0") + "m" : m + "m";
-    }
-    function fmtStops(stops) {
-      if (stops === 0) return "Direct";
-      if (stops != null) return esc(stops) + " escale(s)";
-      return "—";
-    }
-    function renderData(payload) {
-      if (!payload || typeof payload !== "object") return;
-      if (Array.isArray(payload.flights)) {
-        const r = payload.route || {};
-        const subtitle = [
-          r.departure_date,
-          r.return_date ? "→ " + r.return_date : "Aller simple",
-          r.adults ? r.adults + " adulte(s)" : null,
-        ].filter(Boolean).join(" · ");
-        const searchUrl = safeHref(payload.search_url);
-        root.innerHTML = \`
-          <div class="header">
-            <div>
-              <div class="badge-source">Google Flights</div>
-              <h1>\${esc(r.origin || "")} → \${esc(r.destination || "")}</h1>
-              <div class="subtitle">\${esc(subtitle)}</div>
-            </div>
-            \${payload.search_url ? \`<a class="btn btn-ghost" href="\${esc(searchUrl)}" target="_blank" rel="noopener noreferrer">Ouvrir sur Google Flights ↗</a>\` : ""}
-          </div>
-          \${payload.flights.length === 0
-            ? '<div class="empty">Aucun résultat trouvé pour ces critères.</div>'
-            : \`<div class="flight-list">
-              \${payload.flights.map(f => {
-                const airline = f.airline || (Array.isArray(f.airlines) ? f.airlines.join(", ") : "Vol");
-                const duration = f.duration || fmtDuration(f.duration_minutes) || "—";
-                const price = f.price_formatted || (f.price != null ? f.price + " €" : "Prix sur site");
-                return \`
-                <div class="card flight-row">
-                  <div class="flight-main">
-                    <div class="airline"><span>\${esc(airline)}</span>\${f.is_best ? '<span class="pill">Meilleur choix</span>' : ""}</div>
-                    <div class="times">\${esc(f.departure_time || f.departure || "—")} → \${esc(f.arrival_time || f.arrival || "—")}</div>
-                    <div class="meta">\${esc(duration)} · \${fmtStops(f.stops)}</div>
-                  </div>
-                  <div class="flight-cta">
-                    <div class="price">\${esc(price)}</div>
-                    <a class="btn" href="\${esc(searchUrl)}" target="_blank" rel="noopener noreferrer">Voir le vol</a>
-                  </div>
-                </div>\`;
-              }).join("")}
-            </div>\`}\`;
-        return;
-      }
-      if (Array.isArray(payload.itineraries)) {
-        const r = payload.route || {};
-        const subtitle = [
-          r.departure_date,
-          r.return_date ? "→ " + r.return_date : "Aller simple",
-        ].filter(Boolean).join(" · ");
-        const searchUrl = safeHref(payload.search_url);
-        root.innerHTML = \`
-          <div class="header">
-            <div>
-              <div class="badge-source">Skyscanner</div>
-              <h1>\${esc(r.origin?.skyId || r.origin || "")} → \${esc(r.destination?.skyId || r.destination || "")}</h1>
-              <div class="subtitle">\${esc(subtitle)}</div>
-            </div>
-            \${payload.search_url ? \`<a class="btn btn-ghost" href="\${esc(searchUrl)}" target="_blank" rel="noopener noreferrer">Ouvrir sur Skyscanner ↗</a>\` : ""}
-          </div>
-          \${payload.itineraries.length === 0
-            ? '<div class="empty">Aucun résultat trouvé pour ces critères.</div>'
-            : \`<div class="flight-list">
-              \${payload.itineraries.map(it => {
-                const leg = it.legs?.[0] || {};
-                const badge = it.legs?.length > 1 ? "Aller-retour" : "Aller simple";
-                return \`
-                <div class="card flight-row">
-                  <div class="flight-main">
-                    <div class="airline"><span>\${esc((leg.airlines || []).join(", ") || "Skyscanner")}</span><span class="pill">\${esc(badge)}</span></div>
-                    <div class="times">\${esc(leg.departure ? String(leg.departure).slice(11, 16) : "—")} → \${esc(leg.arrival ? String(leg.arrival).slice(11, 16) : "—")}</div>
-                    <div class="meta">\${esc(fmtDuration(leg.duration_minutes) || "—")} · \${fmtStops(leg.stops)}</div>
-                  </div>
-                  <div class="flight-cta">
-                    <div class="price">\${esc(it.price || "Voir tarif")}</div>
-                    <a class="btn" href="\${esc(searchUrl)}" target="_blank" rel="noopener noreferrer">Voir le vol</a>
-                  </div>
-                </div>\`;
-              }).join("")}
-            </div>\`}\`;
-        return;
-      }
-      if (Array.isArray(payload.searchResults)) {
-        const searchUrl = safeHref(payload.searchUrl);
-        root.innerHTML = \`
-          <div class="header">
-            <div>
-              <div class="badge-source">Airbnb</div>
-              <h1>Sélection Airbnb</h1>
-              <div class="subtitle">\${payload.searchResults.length} logement(s) trouvé(s)</div>
-            </div>
-            \${payload.searchUrl ? \`<a class="btn btn-ghost" href="\${esc(searchUrl)}" target="_blank" rel="noopener noreferrer">Ouvrir sur Airbnb ↗</a>\` : ""}
-          </div>
-          \${payload.searchResults.length === 0
-            ? '<div class="empty">Aucun résultat trouvé pour ces critères.</div>'
-            : \`<div class="grid">
-              \${payload.searchResults.slice(0, 15).map(s => {
-                const name = s?.demandStayListing?.description?.name?.localizedStringWithTranslationPreference || s?.title || "Logement Airbnb";
-                const price = s?.structuredDisplayPrice?.primaryLine?.accessibilityLabel || s?.structuredDisplayPrice?.primaryLine?.price || s?.price || "Voir tarif";
-                const rating = s?.avgRatingA11yLabel || s?.rating || "";
-                const details = s?.structuredContent?.primaryLine || "";
-                const badges = s?.badges || "";
-                const photo = s?.contextualPictures?.[0]?.picture || s?.thumbnail || "";
-                const safePhoto = photo ? safeHref(photo) : "";
-                const itemUrl = safeHref(s?.url || payload.searchUrl);
-                return \`
-                <div class="card">
-                  \${safePhoto !== "#" && safePhoto ? \`<img class="stay-img" src="\${esc(safePhoto)}" alt="\${esc(name)}" loading="lazy" />\` : ""}
-                  <div class="card-body">
-                    <div class="stay-title">\${esc(name)}</div>
-                    \${details ? \`<div class="meta">\${esc(details)}</div>\` : ""}
-                    \${rating ? \`<div class="meta">★ \${esc(rating)}</div>\` : ""}
-                    \${badges ? \`<span class="pill" style="align-self:flex-start">\${esc(badges)}</span>\` : ""}
-                    <div class="stay-footer">
-                      <div class="price" style="font-size:16px;">\${esc(price)}</div>
-                      <a class="btn" href="\${esc(itemUrl)}" target="_blank" rel="noopener noreferrer">Voir l'annonce</a>
-                    </div>
-                  </div>
-                </div>\`;
-              }).join("")}
-            </div>\`}\`;
-      }
-    }
-
     window.addEventListener("message", (event) => {
       const msg = event.data;
       if (!msg || typeof msg !== "object") return;
       if (msg.method === "ui/notifications/tool-result" && msg.params) {
+        if (msg.params.structuredContent) { handlePayload(msg.params.structuredContent); return; }
         const textBlock = msg.params?.content?.find?.((c) => c.type === "text")?.text;
-        if (textBlock) {
-          try { renderData(JSON.parse(textBlock)); } catch {}
-        }
+        if (textBlock) { try { handlePayload(JSON.parse(textBlock)); } catch {} }
       }
     });
-
     window.parent?.postMessage({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "ui/initialize",
-      params: { appInfo: { name: "unified-travel-cards", version: "2.1.0" }, capabilities: {} }
+      jsonrpc: "2.0", id: 1, method: "ui/initialize",
+      params: { appInfo: { name: "unified-travel-airbnb-map", version: "2.1.0" }, capabilities: {} }
     }, "*");
   </script>
 </body>

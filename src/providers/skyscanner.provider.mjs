@@ -7,6 +7,10 @@ const MIN_REQUEST_INTERVAL_MS = 1350;
 const MAX_429_RETRIES = 2;
 const RESULT_CACHE_TTL_MS = 10 * 60 * 1000;
 const AIRPORT_CACHE_FILE = "/tmp/skyscanner_airports_cache.json";
+const VERIFIED_AIRPORTS = {
+  CDG: { skyId: "CDG", entityId: "95565041", title: "Paris Charles de Gaulle (CDG)" },
+  ATH: { skyId: "ATH", entityId: "95673624", title: "Athens International (ATH)" },
+};
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -171,7 +175,7 @@ export class SkyscannerProvider {
   }
 
   loadAirportCache() {
-    const cache = new Map();
+    const cache = new Map(Object.entries(VERIFIED_AIRPORTS));
     try {
       if (fs.existsSync(AIRPORT_CACHE_FILE)) {
         const parsed = JSON.parse(fs.readFileSync(AIRPORT_CACHE_FILE, "utf8"));
@@ -320,11 +324,8 @@ export class SkyscannerProvider {
   }
 
   async executeFlightSearch(flightParams) {
-    // Endpoint v1 documente en priorite, puis v2 en secours si status:false ou 404
-    const endpoints = [
-      "/api/v1/flights/searchFlights",
-      "/api/v2/flights/searchFlights",
-    ];
+    // Endpoint v2 confirme fonctionnel en benchmark (evite de gaspiller 1 requete sur v1)
+    const endpoints = ["/api/v2/flights/searchFlights"];
 
     let lastRaw = null;
     let usedEndpoint = null;

@@ -7,6 +7,7 @@ import { AirbnbProvider } from "./providers/airbnb.provider.mjs";
 import { GoogleFlightsProvider } from "./providers/google-flights.provider.mjs";
 import { SkyscannerProvider } from "./providers/skyscanner.provider.mjs";
 import { VisualBoardStore, renderStandaloneBoardHtml } from "./ui/cards.mjs";
+import { fetchNearbyPois } from "./services/pois.mjs";
 
 const PORT = Number(process.env.PORT || 10000);
 const STATELESS = process.env.MCP_STATELESS === "true";
@@ -222,6 +223,14 @@ const httpServer = http.createServer(async (req, res) => {
       });
     }
 
+    if (url.pathname === "/api/pois" && req.method === "GET") {
+      const lat = url.searchParams.get("lat");
+      const lng = url.searchParams.get("lng");
+      const radius = url.searchParams.get("radius") || "3500";
+      const result = await fetchNearbyPois(lat, lng, radius);
+      return sendJson(res, result.ok ? 200 : 400, result);
+    }
+
     if (url.pathname.startsWith("/view/") && req.method === "GET") {
       const boardId = url.pathname.slice("/view/".length).trim();
       const board = boardStore.get(boardId);
@@ -229,10 +238,10 @@ const httpServer = http.createServer(async (req, res) => {
         return sendHtml(
           res,
           404,
-          "<!DOCTYPE html><html lang='fr'><body style='background:#0f1115;color:#fff;font-family:sans-serif;padding:40px;text-align:center'><h2>Cette vue cartes a expiré</h2><p>Relance une recherche depuis Gemini pour générer de nouvelles cartes.</p></body></html>"
+          "<!DOCTYPE html><html lang='fr'><body style='background:#f6f7f9;color:#111827;font-family:sans-serif;padding:40px;text-align:center'><h2>Cette vue cartes a expiré</h2><p>Relance une recherche depuis Gemini pour générer de nouvelles cartes.</p></body></html>"
         );
       }
-      return sendHtml(res, 200, renderStandaloneBoardHtml(board));
+      return sendHtml(res, 200, renderStandaloneBoardHtml(board, { publicBaseUrl: PUBLIC_BASE_URL }));
     }
 
     if (url.pathname === "/mcp") {
