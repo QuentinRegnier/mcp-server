@@ -94,7 +94,7 @@ def is_consent_page(url, html):
     url_l = str(url or "").lower()
     if "consent.google." in url_l:
         return True
-    return "consent.google.com/save" in html or "action=\"https://consent.google." in html
+    return "consent.google.com/save" in html or 'action="https://consent.google.' in html
 
 
 def extract_title(html):
@@ -126,6 +126,7 @@ class ConsentAwareFetchIntegration(FetchIntegration):
         self.last_url = None
         self.last_status = None
         self.last_title = None
+        self.last_html = ""
         self.bypassed_consent = False
 
     def fetch_html(self, q):
@@ -147,7 +148,6 @@ class ConsentAwareFetchIntegration(FetchIntegration):
         html = res.text
         final_url = str(getattr(res, "url", GOOGLE_FLIGHTS_URL))
 
-        # Si Google renvoie malgre tout le mur GDPR, on valide le formulaire dynamiquement
         if is_consent_page(final_url, html):
             parser = ConsentFormParser()
             parser.feed(html)
@@ -156,7 +156,6 @@ class ConsentAwareFetchIntegration(FetchIntegration):
                 if "consent.google." in f["action"] and f["inputs"]
             ]
             if save_forms:
-                # On choisit le premier formulaire de validation/refus disponible
                 form = save_forms[0]
                 action_url = urljoin(final_url, form["action"])
                 post_res = client.post(
@@ -190,6 +189,7 @@ class ConsentAwareFetchIntegration(FetchIntegration):
         self.last_url = final_url
         self.last_status = getattr(res, "status_code", None)
         self.last_title = extract_title(html)
+        self.last_html = html
 
         if is_consent_page(final_url, html):
             raise RuntimeError(
@@ -201,6 +201,178 @@ class ConsentAwareFetchIntegration(FetchIntegration):
             )
 
         return html
+
+
+def safe_get(obj, *indices, default=None):
+    cur = obj
+    for idx in indices:
+        if isinstance(cur, (list, tuple)):
+            if isinstance(idx, int) and -len(cur) <= idx < len(cur):
+                cur = cur[idx]
+            else:
+                return default
+        elif isinstance(cur, dict) and idx in cur:
+            cur = cur[idx]
+        else:
+            return default
+        if cur is None:
+            return default
+    return cur
+
+
+def fmt_date(arr):
+    if isinstance(arr, list) and len(arr) >= 3 and all(isinstance(x, int) for x in arr[:3]):
+        return f"{arr[0]:04d}-{arr[1]:02d}-{arr[2]:02d}"
+    return None
+
+
+def fmt_time(arr):
+    if isinstance(arr, list) and len(arr) >= 1 and isinstance(arr[0], int):
+        h = arr[0]
+        m = arr[1] if len(arr) >= 2 and isinstance(arr[1], int) else 0
+        return f"{h:02d}:{m:02d}"
+    return None
+
+
+def fmt_duration(minutes):
+    if not isinstance(minutes, int) or minutes <= 0:
+        return None
+    h, m = divmod(minutes, 60)
+    return f"{h}h {m:02d}m" if h else f"{m}m"
+
+
+def extract_ds1_payload(html):
+    # Cherche le bloc AF_initDataCallback contenant key: 'ds:1'
+    patterns = [
+        r"AF_initDataCallback\(\{\s*key:\s*['\"]ds:1['\"].*?data:",
+        r"key:\s*['\"]ds:1['\"].*?data:",
+    ]
+    decoder = json.JSONDecoder()
+    for pat in patterns:
+        for match in re.finditer(pat, html, re.DOTALL):
+            start = match.end()
+            while start < len(html) and html[start].isspace():
+                start += 1
+            if start < len(html) and html[start] in "[{":
+                try:
+                    payload, _ = decoder.raw_decode(html, start)
+                    return payload
+                except json.JSONDecodeError:
+                    continue
+    return None
+
+
+def parse_single_itinerary(entry, is_best, currency):
+    flight_info = safe_get(entry, 0)
+    if not isinstance(flight_info, list):
+        return None
+
+    airline_code = safe_get(flight_info, 0)
+    airline_names = safe_get(flight_info, 1)
+    if isinstance(airline_names, list) and airline_names:
+        airlines = [str(x) for x in airline_names if x]
+    elif airline_code:
+        airlines = [str(airline_code)]
+    else:
+        airlines = []
+
+    raw_legs = safe_get(flight_info, 2, default=[])
+    legs = []
+    if isinstance(raw_legs, list):
+        for seg in raw_legs:
+            if not isinstance(seg, list):
+                continue
+            carrier_code = safe_get(seg, 22, 0)
+            flight_num = safe_get(seg, 22, 1)
+            carrier_name = safe_get(seg, 22, 3)
+            legs.append(
+                {
+                    "departure_airport": safe_get(seg, 3),
+                    "departure_airport_name": safe_get(seg, 4),
+                    "arrival_airport": safe_get(seg, 6),
+                    "arrival_airport_name": safe_get(seg, 5),
+                    "departure_date": fmt_date(safe_get(seg, 20)),
+                    "departure_time": fmt_time(safe_get(seg, 8)),
+                    "arrival_date": fmt_date(safe_get(seg, 21)),
+                    "arrival_time": fmt_time(safe_get(seg, 10)),
+                    "duration_minutes": safe_get(seg, 11),
+                    "airline": carrier_name or carrier_code,
+                    "flight_number": f"{carrier_code} {flight_num}".strip() if (carrier_code or flight_num) else None,
+                    "aircraft": safe_get(seg, 17),
+                }
+            )
+
+    dep_date = fmt_date(safe_get(flight_info, 4)) or (legs[0]["departure_date"] if legs else None)
+    dep_time = fmt_time(safe_get(flight_info, 5)) or (legs[0]["departure_time"] if legs else None)
+    arr_date = fmt_date(safe_get(flight_info, 7)) or (legs[-1]["arrival_date"] if legs else None)
+    arr_time = fmt_time(safe_get(flight_info, 8)) or (legs[-1]["arrival_time"] if legs else None)
+    duration_min = safe_get(flight_info, 9)
+    if not isinstance(duration_min, int) and legs:
+        mins = [l["duration_minutes"] for l in legs if isinstance(l.get("duration_minutes"), int)]
+        duration_min = sum(mins) if mins else None
+
+    # Extraction securisee du prix (c'est ici que fast_flights leve IndexError sur les vols sans prix)
+    price_val = None
+    price_block = safe_get(entry, 1)
+    if isinstance(price_block, list):
+        cand = safe_get(price_block, 0, 1)
+        if isinstance(cand, (int, float)):
+            price_val = cand
+        else:
+            cand2 = safe_get(price_block, 0, 0)
+            if isinstance(cand2, (int, float)):
+                price_val = cand2
+
+    stops = max(0, len(legs) - 1) if legs else None
+    if not airlines and legs:
+        airlines = list(dict.fromkeys(l["airline"] for l in legs if l.get("airline")))
+
+    if not airlines and not legs and price_val is None:
+        return None
+
+    return {
+        "is_best": is_best,
+        "airline": ", ".join(airlines) if airlines else "Compagnie inconnue",
+        "airlines": airlines,
+        "departure": f"{dep_date} {dep_time}".strip() if (dep_date or dep_time) else None,
+        "arrival": f"{arr_date} {arr_time}".strip() if (arr_date or arr_time) else None,
+        "departure_time": dep_time,
+        "arrival_time": arr_time,
+        "duration_minutes": duration_min,
+        "duration": fmt_duration(duration_min),
+        "stops": stops,
+        "price": price_val,
+        "currency": currency,
+        "price_formatted": f"{int(price_val)} {currency}" if isinstance(price_val, (int, float)) else None,
+        "legs": legs,
+    }
+
+
+def tolerant_parse_html(html, currency):
+    payload = extract_ds1_payload(html)
+    if not isinstance(payload, list):
+        return []
+
+    flights = []
+    buckets = [
+        (safe_get(payload, 2, 0, default=[]), True),
+        (safe_get(payload, 3, 0, default=[]), False),
+    ]
+
+    for bucket, is_best in buckets:
+        if not isinstance(bucket, list):
+            continue
+        for entry in bucket:
+            try:
+                parsed = parse_single_itinerary(entry, is_best, currency)
+                if parsed:
+                    flights.append(parsed)
+            except Exception:
+                continue
+
+    # Privilegie les vols avec prix en tete, puis trie par tarif croissant
+    flights.sort(key=lambda f: (f["price"] is None, f["price"] if f["price"] is not None else 10**9))
+    return flights
 
 
 def build_google_flights_url(origin, destination, departure_date, return_date=None):
@@ -242,7 +414,7 @@ def parse_stops(flight_dict):
         digits = "".join(ch for ch in text if ch.isdigit())
         if digits:
             return int(digits)
-    segments = flight_dict.get("flights")
+    segments = flight_dict.get("legs") or flight_dict.get("flights")
     if isinstance(segments, list) and len(segments) > 0:
         return max(0, len(segments) - 1)
     return None
@@ -269,7 +441,6 @@ def run_search(req):
     infants_in_seat = int(req.get("infants_in_seat", 0))
     infants_on_lap = int(req.get("infants_on_lap", 0))
     seat = req.get("seat", "economy")
-    max_stops = req.get("max_stops")
     currency = req.get("currency", "EUR")
     trip = "round-trip" if return_date else "one-way"
 
@@ -284,18 +455,12 @@ def run_search(req):
 
     if hasattr(fast_flights, "create_query") and hasattr(fast_flights, "FlightQuery"):
         FlightQuery = fast_flights.FlightQuery
-        leg_common = {"max_stops": int(max_stops)} if max_stops is not None else {}
-
+        # Ne pas passer max_stops a FlightQuery (declenche un bug IndexError dans fast-flights v3)
         legs = [
             FlightQuery(
                 **filter_kwargs(
                     FlightQuery,
-                    {
-                        "date": departure_date,
-                        "from_airport": origin,
-                        "to_airport": destination,
-                        **leg_common,
-                    },
+                    {"date": departure_date, "from_airport": origin, "to_airport": destination},
                 )
             )
         ]
@@ -304,12 +469,7 @@ def run_search(req):
                 FlightQuery(
                     **filter_kwargs(
                         FlightQuery,
-                        {
-                            "date": return_date,
-                            "from_airport": destination,
-                            "to_airport": origin,
-                            **leg_common,
-                        },
+                        {"date": return_date, "from_airport": destination, "to_airport": origin},
                     )
                 )
             )
@@ -326,8 +486,21 @@ def run_search(req):
                 },
             )
         )
-        return fast_flights.get_flights(query, integration=fetcher), trip, fetcher
 
+        # Recupere le HTML une seule fois, puis tente le parseur tolerant directement
+        html = fetcher.fetch_html(query)
+        tolerant_flights = tolerant_parse_html(html, currency)
+        if tolerant_flights:
+            return tolerant_flights, trip, "tolerant_ds1"
+
+        # Fallback sur le parseur natif de fast-flights si ds:1 a une variante
+        try:
+            native = fast_flights.parser.parse(html)
+            return native, trip, "native_parser"
+        except Exception:
+            return [], trip, "empty_after_parse"
+
+    # Fallback v2
     FlightData = fast_flights.FlightData
     legs = [FlightData(date=departure_date, from_airport=origin, to_airport=destination)]
     if return_date:
@@ -343,7 +516,7 @@ def run_search(req):
             "fetch_mode": "common",
         },
     )
-    return fast_flights.get_flights(**kwargs), trip, fetcher
+    return fast_flights.get_flights(**kwargs), trip, "v2_native"
 
 
 def main():
@@ -365,7 +538,7 @@ def main():
     search_url = build_google_flights_url(origin, destination, departure_date, return_date)
 
     try:
-        result, trip, fetcher = run_search(req)
+        result, trip, parser_used = run_search(req)
     except Exception as exc:
         print(
             json.dumps(
@@ -400,6 +573,7 @@ def main():
     output = {
         "ok": True,
         "provider": "google_flights",
+        "parser": parser_used,
         "route": {
             "origin": origin,
             "destination": destination,
