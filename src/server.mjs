@@ -6,19 +6,29 @@ import { TravelMcpRegistry } from "./mcp/gateway.mjs";
 import { AirbnbProvider } from "./providers/airbnb.provider.mjs";
 import { GoogleFlightsProvider } from "./providers/google-flights.provider.mjs";
 import { SkyscannerProvider } from "./providers/skyscanner.provider.mjs";
+import { VisualBoardStore, renderStandaloneBoardHtml } from "./ui/cards.mjs";
 
 const PORT = Number(process.env.PORT || 10000);
 const STATELESS = process.env.MCP_STATELESS === "true";
+const PUBLIC_BASE_URL =
+  process.env.RENDER_EXTERNAL_URL ||
+  process.env.PUBLIC_BASE_URL ||
+  "https://mcp-server-havc.onrender.com";
 const SESSION_TTL_MS = 30 * 60 * 1000;
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 
-const registry = new TravelMcpRegistry([
-  new AirbnbProvider(),
-  new GoogleFlightsProvider(),
-  new SkyscannerProvider(),
-]);
+const boardStore = new VisualBoardStore();
 
-const sessions = new Map(); // sessionId -> { transport, server, lastSeen }
+const registry = new TravelMcpRegistry(
+  [
+    new AirbnbProvider(),
+    new GoogleFlightsProvider(),
+    new SkyscannerProvider(),
+  ],
+  { boardStore, publicBaseUrl: PUBLIC_BASE_URL }
+);
+
+const sessions = new Map();
 
 setInterval(() => {
   const now = Date.now();
@@ -44,6 +54,11 @@ function setCorsHeaders(res) {
 function sendJson(res, statusCode, payload) {
   res.writeHead(statusCode, { "Content-Type": "application/json" });
   res.end(JSON.stringify(payload));
+}
+
+function sendHtml(res, statusCode, html) {
+  res.writeHead(statusCode, { "Content-Type": "text/html; charset=utf-8" });
+  res.end(html);
 }
 
 function readJsonBody(req) {
@@ -75,7 +90,6 @@ function readJsonBody(req) {
 }
 
 function normalizeAcceptHeader(req) {
-  // Evite les 406 sur les clients MCP qui n'envoient que application/json ou */*
   if (req.method === "POST") {
     const accept = String(req.headers.accept || "");
     if (!accept.includes("application/json") || !accept.includes("text/event-stream")) {
@@ -200,11 +214,25 @@ const httpServer = http.createServer(async (req, res) => {
       return sendJson(res, 200, {
         status: "ok",
         service: "unified-travel-mcp",
+        version: "2.1.0",
         mode: STATELESS ? "stateless" : "stateful",
         endpoint: "/mcp",
         activeSessions: sessions.size,
         providers: registry.status(),
       });
+    }
+
+    if (url.pathname.startsWith("/view/") && req.method === "GET") {
+      const boardId = url.pathname.slice("/view/".length).trim();
+      const board = boardStore.get(boardId);
+      if (!board) {
+        return sendHtml(
+          res,
+          404,
+          "<!DOCTYPE html><html lang='fr'><body style='background:#0f1115;color:#fff;font-family:sans-serif;padding:40px;text-align:center'><h2>Cette vue cartes a expiré</h2><p>Relance une recherche depuis Gemini pour générer de nouvelles cartes.</p></body></html>"
+        );
+      }
+      return sendHtml(res, 200, renderStandaloneBoardHtml(board));
     }
 
     if (url.pathname === "/mcp") {
