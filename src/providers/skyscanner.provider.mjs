@@ -248,7 +248,7 @@ export class SkyscannerProvider {
 
     if (res.status === 429) {
       const remaining = this.lastQuota?.remaining;
-      if (remaining !== null && remaining <= 0) {
+      if (remaining != null && remaining <= 0) {
         const err = new Error(
           `Quota RapidAPI mensuel epuise (remaining=0/${this.lastQuota?.limit ?? "?"}).`
         );
@@ -340,7 +340,7 @@ export class SkyscannerProvider {
           break;
         }
         // Si status === false, on tente le second endpoint seulement s'il reste assez de quota
-        if (this.lastQuota?.remaining !== null && this.lastQuota.remaining <= 2) {
+        if (this.lastQuota?.remaining != null && this.lastQuota.remaining <= 2) {
           break;
         }
       } catch (err) {
@@ -365,7 +365,7 @@ export class SkyscannerProvider {
       lastRaw?.status !== false &&
       ctx.status === "incomplete" &&
       ctx.sessionId &&
-      (this.lastQuota?.remaining === null || this.lastQuota?.remaining > 1);
+      (this.lastQuota?.remaining == null || this.lastQuota.remaining > 1);
 
     if (canPoll) {
       await sleep(2500);

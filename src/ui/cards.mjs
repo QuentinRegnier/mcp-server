@@ -154,6 +154,7 @@ export function normalizeToolPayloadForCards(toolName, rawPayload) {
           item?.price ||
           "Voir tarif";
         const rating = item?.avgRatingA11yLabel || item?.rating || "";
+        const details = item?.structuredContent?.primaryLine || "";
         const badges = item?.badges || "";
         const photo =
           item?.contextualPictures?.[0]?.picture ||
@@ -163,6 +164,7 @@ export function normalizeToolPayloadForCards(toolName, rawPayload) {
           title: name,
           price,
           rating,
+          details,
           badges,
           photo,
           url: item?.url || rawPayload.searchUrl,
@@ -297,8 +299,9 @@ export function renderStandaloneBoardHtml(board) {
         ${s.photo ? `<img class="stay-img" src="${escapeHtml(safeHref(s.photo))}" alt="${escapeHtml(s.title)}" loading="lazy" />` : ""}
         <div class="card-body">
           <div class="stay-title">${escapeHtml(s.title)}</div>
+          ${s.details ? `<div class="meta">${escapeHtml(s.details)}</div>` : ""}
           ${s.rating ? `<div class="meta">★ ${escapeHtml(s.rating)}</div>` : ""}
-          ${s.badges ? `<div class="meta">${escapeHtml(s.badges)}</div>` : ""}
+          ${s.badges ? `<span class="pill" style="align-self:flex-start">${escapeHtml(s.badges)}</span>` : ""}
           <div class="stay-footer">
             <div class="price" style="font-size:16px;">${escapeHtml(s.price)}</div>
             <a class="btn" href="${escapeHtml(safeHref(s.url))}" target="_blank" rel="noopener noreferrer">Voir l'annonce</a>
@@ -350,97 +353,148 @@ export function renderMcpAppWidgetHtml() {
   <script>
     const root = document.getElementById("root");
     function esc(v) {
-      return String(v ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+      return String(v ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+    function safeHref(url) {
+      const s = String(url || "").trim();
+      return /^https?:\/\//i.test(s) ? s : "#";
+    }
+    function fmtDuration(mins) {
+      if (!Number.isFinite(Number(mins)) || Number(mins) <= 0) return "";
+      const total = Number(mins);
+      const h = Math.floor(total / 60);
+      const m = total % 60;
+      return h > 0 ? h + "h " + String(m).padStart(2, "0") + "m" : m + "m";
+    }
+    function fmtStops(stops) {
+      if (stops === 0) return "Direct";
+      if (stops != null) return esc(stops) + " escale(s)";
+      return "—";
     }
     function renderData(payload) {
       if (!payload || typeof payload !== "object") return;
       if (Array.isArray(payload.flights)) {
         const r = payload.route || {};
+        const subtitle = [
+          r.departure_date,
+          r.return_date ? "→ " + r.return_date : "Aller simple",
+          r.adults ? r.adults + " adulte(s)" : null,
+        ].filter(Boolean).join(" · ");
+        const searchUrl = safeHref(payload.search_url);
         root.innerHTML = \`
           <div class="header">
             <div>
               <div class="badge-source">Google Flights</div>
-              <h1>\${esc(r.origin)} → \${esc(r.destination)}</h1>
-              <div class="subtitle">\${esc(r.departure_date || "")} \${r.return_date ? "→ " + esc(r.return_date) : ""}</div>
+              <h1>\${esc(r.origin || "")} → \${esc(r.destination || "")}</h1>
+              <div class="subtitle">\${esc(subtitle)}</div>
             </div>
-            \${payload.search_url ? \`<a class="btn btn-ghost" href="\${esc(payload.search_url)}" target="_blank" rel="noopener">Google Flights ↗</a>\` : ""}
+            \${payload.search_url ? \`<a class="btn btn-ghost" href="\${esc(searchUrl)}" target="_blank" rel="noopener noreferrer">Ouvrir sur Google Flights ↗</a>\` : ""}
           </div>
-          <div class="flight-list">
-            \${payload.flights.map(f => \`
-              <div class="card flight-row">
-                <div class="flight-main">
-                  <div class="airline"><span>\${esc(f.airline || "Vol")}</span>\${f.is_best ? '<span class="pill">Meilleur choix</span>' : ''}</div>
-                  <div class="times">\${esc(f.departure_time || f.departure || "—")} → \${esc(f.arrival_time || f.arrival || "—")}</div>
-                  <div class="meta">\${esc(f.duration || "—")} · \${f.stops === 0 ? "Direct" : esc(f.stops) + " escale(s)"}</div>
-                </div>
-                <div class="flight-cta">
-                  <div class="price">\${esc(f.price_formatted || (f.price ? f.price + " €" : "Voir tarif"))}</div>
-                  <a class="btn" href="\${esc(payload.search_url || "#")}" target="_blank" rel="noopener">Voir le vol</a>
-                </div>
-              </div>
-            \`).join("")}
-          </div>\`;
+          \${payload.flights.length === 0
+            ? '<div class="empty">Aucun résultat trouvé pour ces critères.</div>'
+            : \`<div class="flight-list">
+              \${payload.flights.map(f => {
+                const airline = f.airline || (Array.isArray(f.airlines) ? f.airlines.join(", ") : "Vol");
+                const duration = f.duration || fmtDuration(f.duration_minutes) || "—";
+                const price = f.price_formatted || (f.price != null ? f.price + " €" : "Prix sur site");
+                return \`
+                <div class="card flight-row">
+                  <div class="flight-main">
+                    <div class="airline"><span>\${esc(airline)}</span>\${f.is_best ? '<span class="pill">Meilleur choix</span>' : ""}</div>
+                    <div class="times">\${esc(f.departure_time || f.departure || "—")} → \${esc(f.arrival_time || f.arrival || "—")}</div>
+                    <div class="meta">\${esc(duration)} · \${fmtStops(f.stops)}</div>
+                  </div>
+                  <div class="flight-cta">
+                    <div class="price">\${esc(price)}</div>
+                    <a class="btn" href="\${esc(searchUrl)}" target="_blank" rel="noopener noreferrer">Voir le vol</a>
+                  </div>
+                </div>\`;
+              }).join("")}
+            </div>\`}\`;
         return;
       }
       if (Array.isArray(payload.itineraries)) {
         const r = payload.route || {};
+        const subtitle = [
+          r.departure_date,
+          r.return_date ? "→ " + r.return_date : "Aller simple",
+        ].filter(Boolean).join(" · ");
+        const searchUrl = safeHref(payload.search_url);
         root.innerHTML = \`
           <div class="header">
             <div>
               <div class="badge-source">Skyscanner</div>
-              <h1>\${esc(r.origin?.skyId || "")} → \${esc(r.destination?.skyId || "")}</h1>
-              <div class="subtitle">\${esc(r.departure_date || "")} \${r.return_date ? "→ " + esc(r.return_date) : ""}</div>
+              <h1>\${esc(r.origin?.skyId || r.origin || "")} → \${esc(r.destination?.skyId || r.destination || "")}</h1>
+              <div class="subtitle">\${esc(subtitle)}</div>
             </div>
-            \${payload.search_url ? \`<a class="btn btn-ghost" href="\${esc(payload.search_url)}" target="_blank" rel="noopener">Skyscanner ↗</a>\` : ""}
+            \${payload.search_url ? \`<a class="btn btn-ghost" href="\${esc(searchUrl)}" target="_blank" rel="noopener noreferrer">Ouvrir sur Skyscanner ↗</a>\` : ""}
           </div>
-          <div class="flight-list">
-            \${payload.itineraries.map(it => {
-              const leg = it.legs?.[0] || {};
-              return \`
-              <div class="card flight-row">
-                <div class="flight-main">
-                  <div class="airline"><span>\${esc((leg.airlines || []).join(", ") || "Vol")}</span></div>
-                  <div class="times">\${esc((leg.departure || "").slice(11,16) || "—")} → \${esc((leg.arrival || "").slice(11,16) || "—")}</div>
-                  <div class="meta">\${leg.duration_minutes ? Math.floor(leg.duration_minutes/60) + "h " + String(leg.duration_minutes%60).padStart(2,"0") + "m" : "—"} · \${leg.stops === 0 ? "Direct" : esc(leg.stops) + " escale(s)"}</div>
-                </div>
-                <div class="flight-cta">
-                  <div class="price">\${esc(it.price || "Voir tarif")}</div>
-                  <a class="btn" href="\${esc(payload.search_url || "#")}" target="_blank" rel="noopener">Voir sur Skyscanner</a>
-                </div>
-              </div>\`;
-            }).join("")}
-          </div>\`;
+          \${payload.itineraries.length === 0
+            ? '<div class="empty">Aucun résultat trouvé pour ces critères.</div>'
+            : \`<div class="flight-list">
+              \${payload.itineraries.map(it => {
+                const leg = it.legs?.[0] || {};
+                const badge = it.legs?.length > 1 ? "Aller-retour" : "Aller simple";
+                return \`
+                <div class="card flight-row">
+                  <div class="flight-main">
+                    <div class="airline"><span>\${esc((leg.airlines || []).join(", ") || "Skyscanner")}</span><span class="pill">\${esc(badge)}</span></div>
+                    <div class="times">\${esc(leg.departure ? String(leg.departure).slice(11, 16) : "—")} → \${esc(leg.arrival ? String(leg.arrival).slice(11, 16) : "—")}</div>
+                    <div class="meta">\${esc(fmtDuration(leg.duration_minutes) || "—")} · \${fmtStops(leg.stops)}</div>
+                  </div>
+                  <div class="flight-cta">
+                    <div class="price">\${esc(it.price || "Voir tarif")}</div>
+                    <a class="btn" href="\${esc(searchUrl)}" target="_blank" rel="noopener noreferrer">Voir le vol</a>
+                  </div>
+                </div>\`;
+              }).join("")}
+            </div>\`}\`;
         return;
       }
       if (Array.isArray(payload.searchResults)) {
+        const searchUrl = safeHref(payload.searchUrl);
         root.innerHTML = \`
           <div class="header">
             <div>
               <div class="badge-source">Airbnb</div>
-              <h1>Logements disponibles</h1>
-              <div class="subtitle">\${payload.searchResults.length} résultats</div>
+              <h1>Sélection Airbnb</h1>
+              <div class="subtitle">\${payload.searchResults.length} logement(s) trouvé(s)</div>
             </div>
-            \${payload.searchUrl ? \`<a class="btn btn-ghost" href="\${esc(payload.searchUrl)}" target="_blank" rel="noopener">Tout voir sur Airbnb ↗</a>\` : ""}
+            \${payload.searchUrl ? \`<a class="btn btn-ghost" href="\${esc(searchUrl)}" target="_blank" rel="noopener noreferrer">Ouvrir sur Airbnb ↗</a>\` : ""}
           </div>
-          <div class="grid">
-            \${payload.searchResults.slice(0, 12).map(s => {
-              const name = s?.demandStayListing?.description?.name?.localizedStringWithTranslationPreference || s?.title || "Logement";
-              const price = s?.structuredDisplayPrice?.primaryLine?.accessibilityLabel || s?.structuredDisplayPrice?.primaryLine?.price || "Voir tarif";
-              const photo = s?.contextualPictures?.[0]?.picture || "";
-              return \`
-              <div class="card">
-                \${photo ? \`<img class="stay-img" src="\${esc(photo)}" alt="\${esc(name)}" />\` : ""}
-                <div class="card-body">
-                  <div class="stay-title">\${esc(name)}</div>
-                  \${s?.avgRatingA11yLabel ? \`<div class="meta">★ \${esc(s.avgRatingA11yLabel)}</div>\` : ""}
-                  <div class="stay-footer">
-                    <div class="price" style="font-size:15px;">\${esc(price)}</div>
-                    <a class="btn" href="\${esc(s?.url || payload.searchUrl || "#")}" target="_blank" rel="noopener">Réserver</a>
+          \${payload.searchResults.length === 0
+            ? '<div class="empty">Aucun résultat trouvé pour ces critères.</div>'
+            : \`<div class="grid">
+              \${payload.searchResults.slice(0, 15).map(s => {
+                const name = s?.demandStayListing?.description?.name?.localizedStringWithTranslationPreference || s?.title || "Logement Airbnb";
+                const price = s?.structuredDisplayPrice?.primaryLine?.accessibilityLabel || s?.structuredDisplayPrice?.primaryLine?.price || s?.price || "Voir tarif";
+                const rating = s?.avgRatingA11yLabel || s?.rating || "";
+                const details = s?.structuredContent?.primaryLine || "";
+                const badges = s?.badges || "";
+                const photo = s?.contextualPictures?.[0]?.picture || s?.thumbnail || "";
+                const safePhoto = photo ? safeHref(photo) : "";
+                const itemUrl = safeHref(s?.url || payload.searchUrl);
+                return \`
+                <div class="card">
+                  \${safePhoto !== "#" && safePhoto ? \`<img class="stay-img" src="\${esc(safePhoto)}" alt="\${esc(name)}" loading="lazy" />\` : ""}
+                  <div class="card-body">
+                    <div class="stay-title">\${esc(name)}</div>
+                    \${details ? \`<div class="meta">\${esc(details)}</div>\` : ""}
+                    \${rating ? \`<div class="meta">★ \${esc(rating)}</div>\` : ""}
+                    \${badges ? \`<span class="pill" style="align-self:flex-start">\${esc(badges)}</span>\` : ""}
+                    <div class="stay-footer">
+                      <div class="price" style="font-size:16px;">\${esc(price)}</div>
+                      <a class="btn" href="\${esc(itemUrl)}" target="_blank" rel="noopener noreferrer">Voir l'annonce</a>
+                    </div>
                   </div>
-                </div>
-              </div>\`;
-            }).join("")}
-          </div>\`;
+                </div>\`;
+              }).join("")}
+            </div>\`}\`;
       }
     }
 
@@ -459,7 +513,7 @@ export function renderMcpAppWidgetHtml() {
       jsonrpc: "2.0",
       id: 1,
       method: "ui/initialize",
-      params: { appInfo: { name: "unified-travel-cards", version: "2.0.0" }, capabilities: {} }
+      params: { appInfo: { name: "unified-travel-cards", version: "2.1.0" }, capabilities: {} }
     }, "*");
   </script>
 </body>

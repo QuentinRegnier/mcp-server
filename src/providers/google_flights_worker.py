@@ -132,7 +132,9 @@ class ConsentAwareFetchIntegration(FetchIntegration):
     def fetch_html(self, q):
         params = q.params() if hasattr(q, "params") else {"q": str(q)}
         params = dict(params)
-        params.setdefault("hl", "en")
+        if not params.get("hl"):
+            params["hl"] = "en"
+        params.setdefault("tfu", "EgQIABABIgA")
 
         client = create_primp_client()
         socs = load_cached_socs()
@@ -195,9 +197,13 @@ class ConsentAwareFetchIntegration(FetchIntegration):
             raise RuntimeError(
                 f"Mur de consentement Google non contourne (HTTP {self.last_status}, url={final_url})."
             )
-        if "/sorry/" in final_url.lower() or "unusual traffic" in html.lower():
+        if (
+            "/sorry/" in final_url.lower()
+            or "unusual traffic" in html.lower()
+            or (self.last_title or "").strip().lower() == "verifying..."
+        ):
             raise RuntimeError(
-                "Google bloque temporairement l'IP du serveur Render (CAPTCHA / unusual traffic)."
+                "Google bloque temporairement l'IP du serveur (CAPTCHA / verification anti-bot)."
             )
 
         return html
@@ -245,15 +251,16 @@ def decode_first_json_list(text):
     decoder = json.JSONDecoder()
     # 1. Cible prioritaire : data:[...] ou =[...]
     for pat in (r"data\s*:\s*\[", r"=\s*\["):
-        for match in re.finditer(pat, text):
+        match = re.search(pat, text)
+        if match:
             idx = text.find("[", match.start())
             if idx != -1:
                 try:
                     payload, _ = decoder.raw_decode(text, idx)
-                    if isinstance(payload, list) and len(payload) >= 3:
-                        return payload
+                    if isinstance(payload, list):
+                        return payload if len(payload) >= 3 else None
                 except json.JSONDecodeError:
-                    continue
+                    pass
 
     # 2. Repli : premier tableau JSON valide de taille >= 3
     idx = text.find("[")
@@ -268,6 +275,10 @@ def decode_first_json_list(text):
     return None
 
 
+def is_ds1_error_block(text):
+    return "errorHasStatus: true" in text or "travel.frontend.flights.ErrorResponse" in text
+
+
 def extract_ds1_payload(html):
     # Format principal Google Flights : <script class="ds:1">var data = [...];</script>
     tag_match = re.search(
@@ -276,7 +287,10 @@ def extract_ds1_payload(html):
         re.IGNORECASE | re.DOTALL,
     )
     if tag_match:
-        payload = decode_first_json_list(tag_match.group(1))
+        script_body = tag_match.group(1)
+        if is_ds1_error_block(script_body):
+            return None, "ds1_error_response"
+        payload = decode_first_json_list(script_body)
         if payload is not None:
             return payload, "script_class_ds1"
 
@@ -287,7 +301,13 @@ def extract_ds1_payload(html):
         re.DOTALL,
     )
     if cb_match:
-        payload = decode_first_json_list(html[cb_match.end():cb_match.end() + 2_000_000])
+        snippet = html[cb_match.end():cb_match.end() + 2_000_000]
+        end_script = snippet.find("</script>")
+        if end_script != -1:
+            snippet = snippet[:end_script]
+        if is_ds1_error_block(snippet):
+            return None, "ds1_error_response"
+        payload = decode_first_json_list(snippet)
         if payload is not None:
             return payload, "af_init_callback_ds1"
 
@@ -316,9 +336,9 @@ def parse_single_itinerary(entry, is_best, currency):
     airline_code = safe_get(flight_info, 0)
     airline_names = safe_get(flight_info, 1)
     if isinstance(airline_names, list) and airline_names:
-        airlines = [str(x) for x in airline_names if x]
-    elif airline_code:
-        airlines = [str(airline_code)]
+        airlines = [x for x in airline_names if isinstance(x, str) and x.strip()]
+    elif isinstance(airline_code, str) and airline_code.strip():
+        airlines = [airline_code.strip()]
     else:
         airlines = []
 
