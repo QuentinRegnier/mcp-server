@@ -1,50 +1,22 @@
 import { randomBytes } from "node:crypto";
+import {
+  MCP_AIRBNB_MAP_RESOURCE_URI,
+  MCP_APP_MIME_TYPE,
+  MCP_FLIGHTS_RESOURCE_URI,
+  buildAirbnbMapCspMeta,
+  buildFlightsCspMeta,
+} from "./widget-protocol.mjs";
 
-export const MCP_FLIGHTS_RESOURCE_URI = "ui://unified-travel/flights-cards";
-export const MCP_AIRBNB_MAP_RESOURCE_URI = "ui://unified-travel/airbnb-map";
-export const MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
+export {
+  MCP_AIRBNB_MAP_RESOURCE_URI,
+  MCP_APP_MIME_TYPE,
+  MCP_FLIGHTS_RESOURCE_URI,
+  buildAirbnbMapCspMeta,
+  buildFlightsCspMeta,
+};
 
 const MAX_STORED_BOARDS = 100;
 const BOARD_TTL_MS = 60 * 60 * 1000;
-
-export function buildFlightsCspMeta() {
-  return {
-    ui: {
-      csp: {
-        resourceDomains: ["https://logos.skyscnr.com"],
-        connectDomains: [],
-      },
-    },
-  };
-}
-
-export function buildAirbnbMapCspMeta(publicBaseUrl = "https://mcp-server-havc.onrender.com") {
-  const origin = String(publicBaseUrl || "").replace(/\/$/, "");
-  const connectDomains = [
-    "https://tile.openstreetmap.org",
-    "https://*.tile.openstreetmap.fr",
-    "https://overpass-api.de",
-    "https://overpass.kumi.systems",
-    "https://fr.wikipedia.org",
-  ];
-  if (/^https?:\/\//i.test(origin)) {
-    connectDomains.push(origin);
-  }
-  return {
-    ui: {
-      csp: {
-        resourceDomains: [
-          "https://unpkg.com",
-          "https://tile.openstreetmap.org",
-          "https://*.tile.openstreetmap.fr",
-          "https://a0.muscache.com",
-          "https://*.muscache.com",
-        ],
-        connectDomains,
-      },
-    },
-  };
-}
 
 export class VisualBoardStore {
   constructor() {
@@ -348,7 +320,96 @@ export function normalizeToolPayloadForCards(toolName, rawPayload) {
     };
   }
 
-  if (toolName === "airbnb_search" && Array.isArray(rawPayload.searchResults)) {
+  if (toolName === "flights_compare_origins" && Array.isArray(rawPayload.offers)) {
+    const route = rawPayload.route || {};
+    const dest = route.destination || "";
+    const origins = Array.isArray(route.origins) ? route.origins : [];
+    const subtitle = formatRouteSubtitle({
+      departure_date: route.departure_date,
+      return_date: route.return_date,
+      adults: route.adults,
+    });
+    const items = rawPayload.offers.map((o, idx) => ({
+      id: o.id || `cmp-${idx}`,
+      originIata: o.origin_iata || o.legs?.[0]?.origin || "",
+      routeTitle: `${o.origin_label || o.origin_iata || ""} → ${dest}`,
+      subtitle: `${subtitle}${o.is_indicative ? " · Indicatif" : ""}`,
+      price: o.price_total_base != null ? `${Math.round(o.price_total_base)} €` : "Voir tarif",
+      pricePerPerson: o.price_per_person != null ? `${Math.round(o.price_per_person)} € / pers.` : null,
+      provider: o.provider,
+      legs: (o.legs || []).map((leg) => ({
+        origin: leg.origin || o.origin_iata || "",
+        destination: leg.destination || dest,
+        dateLabel: formatFrDayDate(leg.departure),
+        depTime: extractTime(leg.departure),
+        arrTime: extractTime(leg.arrival),
+        duration: formatDuration(leg.duration_minutes),
+        stops: leg.stops ?? null,
+        airline: Array.isArray(leg.airlines) && leg.airlines.length > 0 ? leg.airlines.join(", ") : "Compagnie",
+        logo: Array.isArray(leg.airline_logos) && leg.airline_logos.length > 0 ? leg.airline_logos[0] : null,
+      })),
+      url: o.booking_url || rawPayload.by_origin?.[o.origin_iata]?.search_url || null,
+    }));
+
+    return {
+      kind: "flights",
+      source: "Comparateur multi-aéroports",
+      providerKey: "multi",
+      ctaLabel: "Voir ce vol",
+      title: `${origins.join(" / ")} → ${dest}`,
+      subtitle,
+      origins,
+      comparisonRows: rawPayload.comparison_rows || [],
+      items,
+    };
+  }
+
+  if (toolName === "flights_search_flexible_window" && Array.isArray(rawPayload.windows)) {
+    return {
+      kind: "flexible_flights",
+      source: "Fenêtre glissante",
+      providerKey: "flexible",
+      ctaLabel: "Voir ce vol",
+      title: `${(rawPayload.origins || []).join(" / ")} → ${rawPayload.destination || ""}`,
+      subtitle: `${formatFrShortDate(rawPayload.window_start)} – ${formatFrShortDate(rawPayload.window_end)} · ${rawPayload.duration_nights} nuits`,
+      origins: rawPayload.origins || [],
+      durationNights: rawPayload.duration_nights,
+      groupSize: rawPayload.travelers?.group_size || 1,
+      windows: rawPayload.windows.map((w) => ({
+        departure_date: w.departure_date,
+        return_date: w.return_date,
+        label: formatFrShortDate(w.departure_date),
+        best_price: w.best_price,
+        price_per_person: w.price_per_person,
+        best_origin: w.best_origin,
+        origins: w.origins || [],
+        airbnb_summary: w.airbnb_summary || null,
+        items: (w.offers || []).map((o, idx) => ({
+          id: o.id || `fw-${w.departure_date}-${idx}`,
+          originIata: o.origin_iata || o.legs?.[0]?.origin || "",
+          routeTitle: `${o.origin_label || o.origin_iata || ""} → ${rawPayload.destination || ""}`,
+          subtitle: `${formatFrShortDate(w.departure_date)} – ${formatFrShortDate(w.return_date)} · ${rawPayload.duration_nights} nuits`,
+          price: o.price_total_base != null ? `${Math.round(o.price_total_base)} €` : "Voir tarif",
+          pricePerPerson: o.price_per_person != null ? `${Math.round(o.price_per_person)} € / pers.` : null,
+          legs: (o.legs || []).map((leg) => ({
+            origin: leg.origin || "",
+            destination: leg.destination || "",
+            dateLabel: formatFrDayDate(leg.departure),
+            depTime: extractTime(leg.departure),
+            arrTime: extractTime(leg.arrival),
+            duration: formatDuration(leg.duration_minutes),
+            stops: leg.stops ?? null,
+            airline: Array.isArray(leg.airlines) && leg.airlines.length > 0 ? leg.airlines.join(", ") : "Compagnie",
+            logo: Array.isArray(leg.airline_logos) && leg.airline_logos.length > 0 ? leg.airline_logos[0] : null,
+          })),
+          url: o.booking_url || null,
+        })),
+      })),
+      items: [],
+    };
+  }
+
+  if ((toolName === "airbnb_search" || toolName === "airbnb_search_group") && Array.isArray(rawPayload.searchResults)) {
     const items = rawPayload.searchResults.slice(0, 24).map((item, idx) => {
       const name =
         item?.demandStayListing?.description?.name?.localizedStringWithTranslationPreference ||
@@ -556,9 +617,37 @@ body {
   padding: 28px; text-align: center; color: var(--muted);
   background: var(--card); border-radius: 16px; border: 1px solid var(--border);
 }
+.filter-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+.tab-btn {
+  border: 1px solid var(--border); background: var(--card); color: var(--text);
+  border-radius: 999px; padding: 5px 12px; font-size: 12px; font-weight: 700; cursor: pointer;
+}
+.tab-btn.active { background: var(--blue); color: #fff; border-color: var(--blue); }
+.flex-box {
+  background: var(--card); border: 1px solid var(--border); border-radius: 16px;
+  padding: 14px 16px; margin-bottom: 14px; box-shadow: var(--shadow);
+}
+.flex-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.flex-title { font-size: 14px; font-weight: 700; }
+.flex-meta { font-size: 12px; color: var(--muted); }
+.bars { display: flex; align-items: flex-end; gap: 6px; height: 74px; margin-bottom: 8px; }
+.bar-col { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 3px; cursor: pointer; }
+.bar-fill { width: 100%; border-radius: 6px 6px 2px 2px; background: #cbd5e1; min-height: 8px; transition: background .15s; }
+.bar-col.active .bar-fill { background: var(--blue); }
+.bar-price { font-size: 10px; font-weight: 700; color: var(--muted); white-space: nowrap; }
+.bar-col.active .bar-price { color: var(--blue); }
+.flex-slider { width: 100%; accent-color: var(--blue); cursor: pointer; }
+.airbnb-pill {
+  margin-top: 8px; font-size: 12px; color: var(--text); background: var(--green-bg);
+  border-radius: 10px; padding: 6px 10px; display: inline-flex; gap: 8px; align-items: center;
+}
 `;
 
 const FLIGHTS_CLIENT_SCRIPT = `
+let __flBoard = null;
+let __flOrigin = "ALL";
+let __flWinIdx = 0;
+
 function esc(v) {
   return String(v ?? "")
     .replace(/&/g, "&amp;").replace(/</g, "&lt;")
@@ -585,15 +674,16 @@ function toggleTheme() {
   const isDark = cur === "dark" || (!cur && window.matchMedia("(prefers-color-scheme: dark)").matches);
   root.setAttribute("data-theme", isDark ? "light" : "dark");
 }
-function renderFlightsBoard(board) {
-  const mount = document.getElementById("root");
-  if (!board || !Array.isArray(board.items) || board.items.length === 0) {
-    mount.innerHTML = '<div class="empty">Aucun vol trouvé pour ces critères.</div>';
-    return;
-  }
-  const isGoogle = board.providerKey === "google_flights";
-  const ctaText = board.ctaLabel || (isGoogle ? "Voir sur Google Flights" : "Voir les dates sur Skyscanner");
-  const cardsHtml = board.items.map((item) => {
+function selectOrigin(code) {
+  __flOrigin = code;
+  if (__flBoard) renderFlightsBoard(__flBoard);
+}
+function selectWindow(idx) {
+  __flWinIdx = Number(idx) || 0;
+  if (__flBoard) renderFlightsBoard(__flBoard);
+}
+function buildCardsHtml(items, board, ctaText) {
+  return items.map((item) => {
     const legsHtml = (item.legs || []).map((leg) => {
       const safeLogo = leg.logo ? safeHref(leg.logo) : "#";
       const logoHtml = safeLogo !== "#"
@@ -611,6 +701,7 @@ function renderFlightsBoard(board) {
       '</div>';
     }).join("");
     const href = safeHref(item.url || board.searchUrl);
+    const ppLabel = item.pricePerPerson ? esc(item.pricePerPerson) : "Par personne";
     return '<article class="f-card">' +
       '<div class="f-head">' +
         '<div>' +
@@ -620,7 +711,7 @@ function renderFlightsBoard(board) {
         '<div class="f-price-box">' +
           '<div class="f-from">Dès</div>' +
           '<div class="f-price">' + esc(item.price) + '</div>' +
-          '<div class="f-pp">Par personne</div>' +
+          '<div class="f-pp">' + ppLabel + '</div>' +
         '</div>' +
       '</div>' +
       '<div class="divider"></div>' +
@@ -628,6 +719,64 @@ function renderFlightsBoard(board) {
       '<a class="cta-pill" href="' + esc(href) + '" target="_blank" rel="noopener noreferrer">' + esc(ctaText) + '</a>' +
     '</article>';
   }).join("");
+}
+function renderFlightsBoard(board) {
+  __flBoard = board;
+  const mount = document.getElementById("root");
+  if (!board) {
+    mount.innerHTML = '<div class="empty">Aucun vol trouvé pour ces critères.</div>';
+    return;
+  }
+
+  let items = Array.isArray(board.items) ? board.items : [];
+  let flexHtml = "";
+
+  if (board.kind === "flexible_flights" && Array.isArray(board.windows) && board.windows.length > 0) {
+    if (__flWinIdx >= board.windows.length) __flWinIdx = 0;
+    const activeWin = board.windows[__flWinIdx];
+    items = activeWin.items || [];
+    const prices = board.windows.map((w) => w.best_price).filter((p) => typeof p === "number" && p > 0);
+    const maxP = prices.length ? Math.max(...prices) : 100;
+    const barsHtml = board.windows.map((w, i) => {
+      const h = w.best_price ? Math.max(14, Math.round((w.best_price / maxP) * 56)) : 10;
+      const pTxt = w.best_price ? Math.round(w.best_price) + "€" : "—";
+      return '<div class="bar-col ' + (i === __flWinIdx ? "active" : "") + '" onclick="selectWindow(' + i + ')">' +
+        '<div class="bar-price">' + esc(pTxt) + '</div>' +
+        '<div class="bar-fill" style="height:' + h + 'px"></div>' +
+        '<div class="bar-price">' + esc(w.label) + '</div>' +
+      '</div>';
+    }).join("");
+    const abHtml = activeWin.airbnb_summary
+      ? '<div class="airbnb-pill">🏠 Airbnb dès <strong>' + esc(activeWin.airbnb_summary.cheapest_total || "?") + ' €</strong> (' + esc(activeWin.airbnb_summary.matches_count) + ' dispo.)</div>'
+      : "";
+    flexHtml = '<div class="flex-box">' +
+      '<div class="flex-head">' +
+        '<div class="flex-title">Départ ' + esc(activeWin.departure_date) + ' → ' + esc(activeWin.return_date) + ' (' + esc(board.durationNights) + ' nuits)</div>' +
+        '<div class="flex-meta">' + (activeWin.best_price ? 'Meilleur prix : <strong>' + esc(Math.round(activeWin.best_price)) + ' €</strong> (' + esc(activeWin.best_origin || "") + ')' : 'Aucun tarif live sur ce créneau') + '</div>' +
+      '</div>' +
+      '<div class="bars">' + barsHtml + '</div>' +
+      '<input class="flex-slider" type="range" min="0" max="' + (board.windows.length - 1) + '" value="' + __flWinIdx + '" oninput="selectWindow(this.value)" />' +
+      abHtml +
+    '</div>';
+  }
+
+  const origins = Array.isArray(board.origins) ? board.origins : [];
+  if (__flOrigin !== "ALL" && origins.includes(__flOrigin)) {
+    items = items.filter((it) => it.originIata === __flOrigin);
+  }
+
+  const tabsHtml = origins.length > 1
+    ? '<div class="filter-tabs">' +
+        '<button class="tab-btn ' + (__flOrigin === "ALL" ? "active" : "") + '" onclick="selectOrigin(\\'ALL\\')">Tous</button>' +
+        origins.map((c) => '<button class="tab-btn ' + (__flOrigin === c ? "active" : "") + '" onclick="selectOrigin(\\'' + esc(c) + '\\')">' + esc(c) + '</button>').join("") +
+      '</div>'
+    : "";
+
+  const isGoogle = board.providerKey === "google_flights";
+  const ctaText = board.ctaLabel || (isGoogle ? "Voir sur Google Flights" : "Voir les dates sur Skyscanner");
+  const cardsHtml = items.length > 0
+    ? buildCardsHtml(items, board, ctaText)
+    : '<div class="empty">Aucun vol live sur cette sélection.</div>';
 
   mount.innerHTML =
     '<div class="topbar">' +
@@ -637,6 +786,8 @@ function renderFlightsBoard(board) {
       '</div>' +
       '<button class="theme-btn" type="button" onclick="toggleTheme()" title="Clair / Sombre">◐</button>' +
     '</div>' +
+    flexHtml +
+    tabsHtml +
     '<div class="carousel-shell">' +
       '<button class="nav-btn prev" type="button" aria-label="Précédent" onclick="scrollCarousel(-1)">←</button>' +
       '<div class="carousel" id="carousel">' + cardsHtml + '</div>' +
@@ -1115,8 +1266,8 @@ export function renderFlightsWidgetHtml() {
   <script>
     function handlePayload(p) {
       if (!p || typeof p !== "object") return;
-      if (p.board && p.board.kind === "flights") { renderFlightsBoard(p.board); return; }
-      if (p.kind === "flights") { renderFlightsBoard(p); return; }
+      if (p.board && (p.board.kind === "flights" || p.board.kind === "flexible_flights")) { renderFlightsBoard(p.board); return; }
+      if (p.kind === "flights" || p.kind === "flexible_flights") { renderFlightsBoard(p); return; }
     }
     window.addEventListener("message", (event) => {
       const msg = event.data;
@@ -1129,7 +1280,7 @@ export function renderFlightsWidgetHtml() {
     });
     window.parent?.postMessage({
       jsonrpc: "2.0", id: 1, method: "ui/initialize",
-      params: { appInfo: { name: "unified-travel-flights-cards", version: "2.1.0" }, capabilities: {} }
+      params: { appInfo: { name: "unified-travel-flights-carousel", version: "3.0.0" }, capabilities: {} }
     }, "*");
   </script>
 </body>
@@ -1169,7 +1320,7 @@ export function renderAirbnbMapWidgetHtml({ publicBaseUrl = "https://mcp-server-
     });
     window.parent?.postMessage({
       jsonrpc: "2.0", id: 1, method: "ui/initialize",
-      params: { appInfo: { name: "unified-travel-airbnb-map", version: "2.1.0" }, capabilities: {} }
+      params: { appInfo: { name: "unified-travel-airbnb-map", version: "3.0.0" }, capabilities: {} }
     }, "*");
   </script>
 </body>

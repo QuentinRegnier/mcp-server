@@ -74,17 +74,27 @@ def save_cached_socs(value):
 
 
 def create_primp_client():
+    proxy = (
+        os.environ.get("OUTBOUND_PROXY_URL")
+        or os.environ.get("HTTPS_PROXY")
+        or os.environ.get("HTTP_PROXY")
+        or None
+    )
+    if proxy:
+        proxy = proxy.strip() or None
     for profile in ("chrome_145", "chrome_133", "chrome_131", "chrome_128", None):
         try:
+            kwargs = {"cookie_store": True, "follow_redirects": True}
+            if proxy:
+                kwargs["proxy"] = proxy
             if profile:
                 return PrimpClient(
                     impersonate=profile,
                     impersonate_os="macos",
                     referer=True,
-                    cookie_store=True,
-                    follow_redirects=True,
+                    **kwargs,
                 )
-            return PrimpClient(cookie_store=True, follow_redirects=True)
+            return PrimpClient(**kwargs)
         except Exception:
             continue
     return PrimpClient(cookie_store=True)

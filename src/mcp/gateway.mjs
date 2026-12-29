@@ -12,6 +12,9 @@ import {
   MCP_FLIGHTS_RESOURCE_URI,
   buildAirbnbMapCspMeta,
   buildFlightsCspMeta,
+  buildToolUiMeta,
+} from "../ui/widget-protocol.mjs";
+import {
   normalizeToolPayloadForCards,
   renderAirbnbMapWidgetHtml,
   renderFlightsWidgetHtml,
@@ -20,7 +23,10 @@ import {
 const TOOL_TO_RESOURCE_URI = new Map([
   ["google_flights_search", MCP_FLIGHTS_RESOURCE_URI],
   ["skyscanner_search_flights", MCP_FLIGHTS_RESOURCE_URI],
+  ["flights_compare_origins", MCP_FLIGHTS_RESOURCE_URI],
+  ["flights_search_flexible_window", MCP_FLIGHTS_RESOURCE_URI],
   ["airbnb_search", MCP_AIRBNB_MAP_RESOURCE_URI],
+  ["airbnb_search_group", MCP_AIRBNB_MAP_RESOURCE_URI],
 ]);
 
 export class TravelMcpRegistry {
@@ -56,10 +62,7 @@ export class TravelMcpRegistry {
         if (resourceUri) {
           allTools.push({
             ...tool,
-            _meta: {
-              ...(tool._meta || {}),
-              ui: { resourceUri },
-            },
+            _meta: buildToolUiMeta(resourceUri, tool._meta),
           });
         } else {
           allTools.push(tool);
@@ -84,19 +87,23 @@ export class TravelMcpRegistry {
     try {
       const parsed = JSON.parse(firstTextBlock.text);
       const board = normalizeToolPayloadForCards(toolName, parsed);
-      if (!board || board.items.length === 0) return result;
+      if (!board) return result;
+      const hasItems =
+        (Array.isArray(board.items) && board.items.length > 0) ||
+        (Array.isArray(board.windows) && board.windows.length > 0);
+      if (!hasItems) return result;
 
       const boardId = this.boardStore.save(board);
       const visualBoardUrl = `${this.publicBaseUrl}/view/${boardId}`;
-      const isAirbnb = toolName === "airbnb_search";
+      const isAirbnb = toolName === "airbnb_search" || toolName === "airbnb_search_group";
 
       const enriched = {
         ...parsed,
         visual_cards_url: visualBoardUrl,
         presentation_instructions: isAirbnb
-          ? "Presente les logements sous forme de fiches aerees (prix total, note, configuration, badges, lien '[Voir sur Airbnb](url)') et place en premier le lien vers la carte interactive avec points d'interet : " +
+          ? "Presente les logements sous forme de fiches aerees (prix total, prix/nuit/pers., note, chambres/lits/sdb, badges, lien '[Voir sur Airbnb](url)') et place en premier le lien vers la carte interactive avec POIs : " +
             visualBoardUrl
-          : "Presente chaque vol sous forme de fiche claire (aller et retour si applicable, prix en gras, horaires/duree/escales, lien '[Voir le vol](url)') et inclus tout en haut le lien vers le carrousel visuel : " +
+          : "Presente les vols sous forme de fiches claires ou de tableau comparatif (aller et retour, prix groupe et par personne, durees, escales, lien '[Voir le vol](url)') et inclus tout en haut le lien vers la vue interactive : " +
             visualBoardUrl,
       };
 
@@ -120,7 +127,7 @@ export class TravelMcpRegistry {
 
   createServerInstance() {
     const server = new Server(
-      { name: "unified-travel-mcp", version: "2.1.0" },
+      { name: "unified-travel-mcp", version: "3.0.0" },
       { capabilities: { tools: {}, resources: {} } }
     );
 
@@ -133,15 +140,15 @@ export class TravelMcpRegistry {
       resources: [
         {
           uri: MCP_FLIGHTS_RESOURCE_URI,
-          name: "Flights Carousel Cards",
-          description: "Interactive horizontal carousel for Skyscanner and Google Flights results (MCP Apps SEP-1865).",
+          name: "Flights Carousel & Flexible Slider",
+          description: "Interactive horizontal carousel with multi-airport tabs and flexible date window slider (MCP Apps SEP-1865).",
           mimeType: MCP_APP_MIME_TYPE,
           _meta: buildFlightsCspMeta(),
         },
         {
           uri: MCP_AIRBNB_MAP_RESOURCE_URI,
           name: "Airbnb Interactive Map",
-          description: "Interactive Leaflet map with price pills, synced listing cards, and clickable OSM POIs (MCP Apps SEP-1865).",
+          description: "Interactive OpenStreetMap Leaflet map with normalized price pills, synced cards, and clickable POIs (MCP Apps SEP-1865).",
           mimeType: MCP_APP_MIME_TYPE,
           _meta: buildAirbnbMapCspMeta(this.publicBaseUrl),
         },
