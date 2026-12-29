@@ -173,7 +173,7 @@ class ConsentAwareFetchIntegration(FetchIntegration):
 
                 self.bypassed_consent = True
                 post_url = str(getattr(post_res, "url", ""))
-                if "/travel/flights" in post_url and "AF_initDataCallback" in post_res.text:
+                if "/travel/flights" in post_url and 'class="ds:1"' in post_res.text:
                     res = post_res
                     html = post_res.text
                     final_url = post_url
@@ -227,8 +227,8 @@ def fmt_date(arr):
 
 
 def fmt_time(arr):
-    if isinstance(arr, list) and len(arr) >= 1 and isinstance(arr[0], int):
-        h = arr[0]
+    if isinstance(arr, list) and len(arr) >= 1 and any(isinstance(x, int) for x in arr[:2]):
+        h = arr[0] if isinstance(arr[0], int) else 0
         m = arr[1] if len(arr) >= 2 and isinstance(arr[1], int) else 0
         return f"{h:02d}:{m:02d}"
     return None
@@ -241,24 +241,70 @@ def fmt_duration(minutes):
     return f"{h}h {m:02d}m" if h else f"{m}m"
 
 
-def extract_ds1_payload(html):
-    # Cherche le bloc AF_initDataCallback contenant key: 'ds:1'
-    patterns = [
-        r"AF_initDataCallback\(\{\s*key:\s*['\"]ds:1['\"].*?data:",
-        r"key:\s*['\"]ds:1['\"].*?data:",
-    ]
+def decode_first_json_list(text):
     decoder = json.JSONDecoder()
-    for pat in patterns:
-        for match in re.finditer(pat, html, re.DOTALL):
-            start = match.end()
-            while start < len(html) and html[start].isspace():
-                start += 1
-            if start < len(html) and html[start] in "[{":
+    # 1. Cible prioritaire : data:[...] ou =[...]
+    for pat in (r"data\s*:\s*\[", r"=\s*\["):
+        for match in re.finditer(pat, text):
+            idx = text.find("[", match.start())
+            if idx != -1:
                 try:
-                    payload, _ = decoder.raw_decode(html, start)
-                    return payload
+                    payload, _ = decoder.raw_decode(text, idx)
+                    if isinstance(payload, list) and len(payload) >= 3:
+                        return payload
                 except json.JSONDecodeError:
                     continue
+
+    # 2. Repli : premier tableau JSON valide de taille >= 3
+    idx = text.find("[")
+    while idx != -1:
+        try:
+            payload, _ = decoder.raw_decode(text, idx)
+            if isinstance(payload, list) and len(payload) >= 3:
+                return payload
+        except json.JSONDecodeError:
+            pass
+        idx = text.find("[", idx + 1)
+    return None
+
+
+def extract_ds1_payload(html):
+    # Format principal Google Flights : <script class="ds:1">var data = [...];</script>
+    tag_match = re.search(
+        r"<script\b[^>]*\bclass=['\"][^'\"]*\bds:1\b[^'\"]*['\"][^>]*>(.*?)</script>",
+        html,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if tag_match:
+        payload = decode_first_json_list(tag_match.group(1))
+        if payload is not None:
+            return payload, "script_class_ds1"
+
+    # Format secondaire : AF_initDataCallback({key: 'ds:1', ..., data: [...]})
+    cb_match = re.search(
+        r"AF_initDataCallback\(\{\s*key:\s*['\"]ds:1['\"].*?data\s*:",
+        html,
+        re.DOTALL,
+    )
+    if cb_match:
+        payload = decode_first_json_list(html[cb_match.end():cb_match.end() + 2_000_000])
+        if payload is not None:
+            return payload, "af_init_callback_ds1"
+
+    return None, "no_ds1_found"
+
+
+def extract_price(entry):
+    price_block = safe_get(entry, 1)
+    if not isinstance(price_block, list):
+        return None
+    inner = safe_get(price_block, 0)
+    if isinstance(inner, list):
+        for candidate in (safe_get(inner, 1), safe_get(inner, -1), safe_get(inner, 0)):
+            if isinstance(candidate, (int, float)) and candidate > 0:
+                return candidate
+    if isinstance(inner, (int, float)) and inner > 0:
+        return inner
     return None
 
 
@@ -311,18 +357,7 @@ def parse_single_itinerary(entry, is_best, currency):
         mins = [l["duration_minutes"] for l in legs if isinstance(l.get("duration_minutes"), int)]
         duration_min = sum(mins) if mins else None
 
-    # Extraction securisee du prix (c'est ici que fast_flights leve IndexError sur les vols sans prix)
-    price_val = None
-    price_block = safe_get(entry, 1)
-    if isinstance(price_block, list):
-        cand = safe_get(price_block, 0, 1)
-        if isinstance(cand, (int, float)):
-            price_val = cand
-        else:
-            cand2 = safe_get(price_block, 0, 0)
-            if isinstance(cand2, (int, float)):
-                price_val = cand2
-
+    price_val = extract_price(entry)
     stops = max(0, len(legs) - 1) if legs else None
     if not airlines and legs:
         airlines = list(dict.fromkeys(l["airline"] for l in legs if l.get("airline")))
@@ -349,9 +384,9 @@ def parse_single_itinerary(entry, is_best, currency):
 
 
 def tolerant_parse_html(html, currency):
-    payload = extract_ds1_payload(html)
+    payload, source_tag = extract_ds1_payload(html)
     if not isinstance(payload, list):
-        return []
+        return [], source_tag
 
     flights = []
     buckets = [
@@ -370,9 +405,8 @@ def tolerant_parse_html(html, currency):
             except Exception:
                 continue
 
-    # Privilegie les vols avec prix en tete, puis trie par tarif croissant
     flights.sort(key=lambda f: (f["price"] is None, f["price"] if f["price"] is not None else 10**9))
-    return flights
+    return flights, source_tag
 
 
 def build_google_flights_url(origin, destination, departure_date, return_date=None):
@@ -455,7 +489,6 @@ def run_search(req):
 
     if hasattr(fast_flights, "create_query") and hasattr(fast_flights, "FlightQuery"):
         FlightQuery = fast_flights.FlightQuery
-        # Ne pas passer max_stops a FlightQuery (declenche un bug IndexError dans fast-flights v3)
         legs = [
             FlightQuery(
                 **filter_kwargs(
@@ -487,18 +520,20 @@ def run_search(req):
             )
         )
 
-        # Recupere le HTML une seule fois, puis tente le parseur tolerant directement
         html = fetcher.fetch_html(query)
-        tolerant_flights = tolerant_parse_html(html, currency)
+        tolerant_flights, source_tag = tolerant_parse_html(html, currency)
         if tolerant_flights:
-            return tolerant_flights, trip, "tolerant_ds1"
+            return tolerant_flights, trip, f"tolerant:{source_tag}", None
 
-        # Fallback sur le parseur natif de fast-flights si ds:1 a une variante
-        try:
-            native = fast_flights.parser.parse(html)
-            return native, trip, "native_parser"
-        except Exception:
-            return [], trip, "empty_after_parse"
+        debug_info = {
+            "source_tag": source_tag,
+            "http_status": fetcher.last_status,
+            "title": fetcher.last_title,
+            "html_len": len(html),
+            "has_ds1_literal": "ds:1" in html,
+            "bypassed_consent": fetcher.bypassed_consent,
+        }
+        return [], trip, f"empty:{source_tag}", debug_info
 
     # Fallback v2
     FlightData = fast_flights.FlightData
@@ -516,7 +551,7 @@ def run_search(req):
             "fetch_mode": "common",
         },
     )
-    return fast_flights.get_flights(**kwargs), trip, "v2_native"
+    return fast_flights.get_flights(**kwargs), trip, "v2_native", None
 
 
 def main():
@@ -538,7 +573,7 @@ def main():
     search_url = build_google_flights_url(origin, destination, departure_date, return_date)
 
     try:
-        result, trip, parser_used = run_search(req)
+        result, trip, parser_used, debug_info = run_search(req)
     except Exception as exc:
         print(
             json.dumps(
@@ -588,6 +623,7 @@ def main():
         "search_url": search_url,
         "count": len(flights[:limit]),
         "flights": flights[:limit],
+        **({"debug": debug_info} if debug_info else {}),
     }
     print(json.dumps(output, ensure_ascii=False))
 
